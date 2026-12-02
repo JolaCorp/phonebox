@@ -47,6 +47,11 @@ targets:
         NSCameraUsageDescription: PhoneBox scans the pairing QR code that your desktop agent shows.
         NSLocalNetworkUsageDescription: PhoneBox connects to your paired computer on the local network or Tailscale.
         ITSAppUsesNonExemptEncryption: false
+        CFBundleURLTypes:
+          - CFBundleURLName: net.oxog.phonebox.pair
+            CFBundleTypeRole: Viewer
+            CFBundleURLSchemes:
+              - phonebox
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: net.oxog.phonebox.ios
