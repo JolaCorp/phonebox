@@ -70,12 +70,15 @@ def validate_version_arg(value: str | None, label: str) -> str | None:
 
 
 def check_xctest_output(out: str, suite_label: str) -> tuple[int, int]:
-    matches = re.findall(r"Executed (\d+) tests?, with (\d+) failures?(?: \((\d+) unexpected\))?", out)
+    matches = re.findall(
+        r"Executed (\d+) tests?, with (?:(\d+) tests? skipped and )?(\d+) failures?(?: \((\d+) unexpected\))?",
+        out,
+    )
     if not matches:
         raise RuntimeError(f"{suite_label} test output missing XCTest summary")
     total = max(int(m[0]) for m in matches)
-    failures = sum(int(m[1]) for m in matches)
-    unexpected = sum(int(m[2] or 0) for m in matches)
+    failures = sum(int(m[2]) for m in matches)
+    unexpected = sum(int(m[3] or 0) for m in matches)
     if total <= 0 or failures != 0 or unexpected != 0:
         raise RuntimeError(
             f"{suite_label} tests failed ({total} tests, {failures} failures, {unexpected} unexpected)"
@@ -145,6 +148,8 @@ def verify_app_bundle(
         privacy_path = app_path / "Contents" / "Resources" / "PrivacyInfo.xcprivacy"
         binary_path = app_path / "Contents" / "MacOS" / "PhoneBox"
         resources_dir = app_path / "Contents" / "Resources"
+        if not (resources_dir / "AppIcon.icns").is_file():
+            raise RuntimeError(f"Missing macOS AppIcon.icns in archive: {resources_dir / 'AppIcon.icns'}")
         embedded_agent_dir = resources_dir / "agent"
         if embedded_agent_dir.exists():
             raise RuntimeError(f"Sandboxed TestFlight macOS bundle must not contain Resources/agent: {embedded_agent_dir}")
@@ -217,7 +222,14 @@ def verify_app_bundle(
     }
 
 
-def verify_local_export(platform: str, archive_path: Path, build_root: Path) -> None:
+def verify_local_export(
+    platform: str,
+    archive_path: Path,
+    build_root: Path,
+    *,
+    expected_version: str | None = None,
+    expected_build: str | None = None,
+) -> None:
     export_dir = build_root / "verify-export"
     export_plist = build_root / "ExportOptions-VerifyLocal.plist"
     if export_dir.exists():
@@ -257,6 +269,20 @@ def verify_local_export(platform: str, archive_path: Path, build_root: Path) -> 
                 zf.extractall(unpack)
             app = unpack / "Payload" / "PhoneBox.app"
             run(["codesign", "--verify", "--deep", "--strict", str(app)])
+            if not (app / "embedded.mobileprovision").is_file():
+                raise RuntimeError("Exported iOS IPA missing embedded.mobileprovision")
+            with (app / "Info.plist").open("rb") as f:
+                exported_info = plistlib.load(f)
+            if exported_info.get("CFBundleIdentifier") != BUNDLE_ID:
+                raise RuntimeError(f"Exported iOS CFBundleIdentifier mismatch: {exported_info.get('CFBundleIdentifier')!r}")
+            if expected_version is not None and str(exported_info.get("CFBundleShortVersionString", "")) != expected_version:
+                raise RuntimeError(
+                    f"Exported iOS CFBundleShortVersionString {exported_info.get('CFBundleShortVersionString')!r} != {expected_version!r}"
+                )
+            if expected_build is not None and str(exported_info.get("CFBundleVersion", "")) != expected_build:
+                raise RuntimeError(
+                    f"Exported iOS CFBundleVersion {exported_info.get('CFBundleVersion')!r} != {expected_build!r}"
+                )
             ent_xml = subprocess.check_output(
                 ["codesign", "-d", "--entitlements", "-", "--xml", str(app)],
                 stderr=subprocess.DEVNULL,
@@ -282,6 +308,18 @@ def verify_local_export(platform: str, archive_path: Path, build_root: Path) -> 
             run(["codesign", "--verify", "--deep", "--strict", str(app)])
             if not (app / "Contents" / "embedded.provisionprofile").is_file():
                 raise RuntimeError("Exported macOS app inside PhoneBox.pkg missing embedded.provisionprofile")
+            with (app / "Contents" / "Info.plist").open("rb") as f:
+                exported_info = plistlib.load(f)
+            if exported_info.get("CFBundleIdentifier") != BUNDLE_ID:
+                raise RuntimeError(f"Exported macOS CFBundleIdentifier mismatch: {exported_info.get('CFBundleIdentifier')!r}")
+            if expected_version is not None and str(exported_info.get("CFBundleShortVersionString", "")) != expected_version:
+                raise RuntimeError(
+                    f"Exported macOS CFBundleShortVersionString {exported_info.get('CFBundleShortVersionString')!r} != {expected_version!r}"
+                )
+            if expected_build is not None and str(exported_info.get("CFBundleVersion", "")) != expected_build:
+                raise RuntimeError(
+                    f"Exported macOS CFBundleVersion {exported_info.get('CFBundleVersion')!r} != {expected_build!r}"
+                )
             ent_xml = subprocess.check_output(
                 ["codesign", "-d", "--entitlements", "-", "--xml", str(app)],
                 stderr=subprocess.DEVNULL,
@@ -291,10 +329,16 @@ def verify_local_export(platform: str, archive_path: Path, build_root: Path) -> 
                 raise RuntimeError(
                     f"Unexpected macOS exported application-identifier: {ent.get('com.apple.application-identifier')}"
                 )
-            if ent.get("com.apple.security.app-sandbox") is not True:
-                raise RuntimeError("Exported macOS app missing com.apple.security.app-sandbox=true")
-            if ent.get("com.apple.security.network.client") is not True:
-                raise RuntimeError("Exported macOS app missing com.apple.security.network.client=true")
+            for key in (
+                "com.apple.security.app-sandbox",
+                "com.apple.security.network.client",
+                "com.apple.security.files.user-selected.read-only",
+                "com.apple.security.files.bookmarks.app-scope",
+            ):
+                if ent.get(key) is not True:
+                    raise RuntimeError(f"Exported macOS app missing {key}=true")
+            if ent.get("com.apple.security.cs.disable-library-validation") is True:
+                raise RuntimeError("Exported macOS app must not set com.apple.security.cs.disable-library-validation")
     finally:
         export_plist.unlink(missing_ok=True)
         if export_dir.exists():
@@ -389,7 +433,13 @@ def build_ios(
         expected_build=build_number,
     )
     if verify_export:
-        verify_local_export("ios", archive_path, build_root)
+        verify_local_export(
+            "ios",
+            archive_path,
+            build_root,
+            expected_version=receipt["version"],
+            expected_build=receipt["build"],
+        )
     if upload:
         export_upload(archive_path, ios_dir / "ExportOptions-TestFlight.plist", build_root)
     return receipt
@@ -470,7 +520,13 @@ def build_macos(
         expected_build=build_number,
     )
     if verify_export:
-        verify_local_export("macos", archive_path, build_root)
+        verify_local_export(
+            "macos",
+            archive_path,
+            build_root,
+            expected_version=receipt["version"],
+            expected_build=receipt["build"],
+        )
     if upload:
         export_upload(archive_path, mac_dir / "ExportOptions-TestFlight.plist", build_root)
     return receipt

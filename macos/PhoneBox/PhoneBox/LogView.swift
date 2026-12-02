@@ -110,9 +110,14 @@ struct LogView: View {
     @State private var lines: [String] = []
     @State private var activeURL: URL?
     @State private var sessionURL: URL?
-    @State private var bookmarkError: String?
+    @State private var persistenceError: String?
+    @State private var readError: String?
     @State private var follow = true
     @State private var needsAccess = false
+
+    private var bannerError: String? {
+        readError ?? persistenceError
+    }
 
     var body: some View {
         Group {
@@ -128,8 +133,8 @@ struct LogView: View {
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                         .multilineTextAlignment(.center)
-                    if let bookmarkError {
-                        Label(bookmarkError, systemImage: "exclamationmark.triangle.fill")
+                    if let bannerError {
+                        Label(bannerError, systemImage: "exclamationmark.triangle.fill")
                             .font(.caption)
                             .foregroundStyle(.orange)
                             .multilineTextAlignment(.center)
@@ -141,11 +146,11 @@ struct LogView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 VStack(spacing: 0) {
-                    if let bookmarkError {
+                    if let bannerError {
                         HStack(spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundStyle(.orange)
-                            Text(bookmarkError)
+                            Text(bannerError)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -207,6 +212,7 @@ struct LogView: View {
                 let result = await Task.detached { Self.readCurrent(sessionURL: fallbackSessionURL) }.value
                 if let fresh = result.lines {
                     needsAccess = false
+                    readError = nil
                     activeURL = result.url
                     let display = fresh.isEmpty ? ["Log file is empty: \(result.url?.path ?? suggestedLogPath)"] : fresh
                     if display != lines { lines = display }
@@ -215,6 +221,7 @@ struct LogView: View {
                     needsAccess = true
                 } else {
                     needsAccess = false
+                    readError = nil
                     activeURL = AgentController.logURL
                     let emptyMsg = ["No log yet at \(AgentController.logURL.path)"]
                     if emptyMsg != lines { lines = emptyMsg }
@@ -244,16 +251,17 @@ struct LogView: View {
         sessionURL = url
         do {
             try LogBookmarkStore.save(url: url)
-            bookmarkError = nil
+            persistenceError = nil
         } catch {
-            bookmarkError = "Could not save persistent access across relaunches: \(error.localizedDescription)"
+            persistenceError = "Could not save persistent access across relaunches: \(error.localizedDescription)"
         }
         if let fresh = Self.readWithSecurityScope(url: url) {
             needsAccess = false
+            readError = nil
             activeURL = url
             lines = fresh.isEmpty ? ["Log file is empty: \(url.path)"] : fresh
         } else {
-            bookmarkError = "Could not read \(url.lastPathComponent)."
+            readError = "Could not read \(url.lastPathComponent)."
         }
     }
 
@@ -263,20 +271,32 @@ struct LogView: View {
         return .primary
     }
 
-    nonisolated private static func readCurrent(sessionURL: URL?) -> (url: URL?, lines: [String]?) {
-        if let bookmarked = LogBookmarkStore.loadURL() {
+    nonisolated static func readCurrent(
+        sessionURL: URL?,
+        defaults: UserDefaults = .standard,
+        isSandboxed: Bool = AgentController.isSandboxed
+    ) -> (url: URL?, lines: [String]?) {
+        if let sessionURL {
+            if let lines = readWithSecurityScope(url: sessionURL) {
+                return (sessionURL, lines)
+            }
+            if let refreshed = LogBookmarkStore.loadURL(defaults: defaults, forceResolve: true),
+               refreshed.standardizedFileURL == sessionURL.standardizedFileURL,
+               let lines = readWithSecurityScope(url: refreshed) {
+                return (refreshed, lines)
+            }
+            return (nil, nil)
+        }
+        if let bookmarked = LogBookmarkStore.loadURL(defaults: defaults) {
             if let lines = readWithSecurityScope(url: bookmarked) {
                 return (bookmarked, lines)
             }
-            if let refreshed = LogBookmarkStore.loadURL(forceResolve: true),
+            if let refreshed = LogBookmarkStore.loadURL(defaults: defaults, forceResolve: true),
                let lines = readWithSecurityScope(url: refreshed) {
                 return (refreshed, lines)
             }
         }
-        if let sessionURL, let lines = readWithSecurityScope(url: sessionURL) {
-            return (sessionURL, lines)
-        }
-        if !AgentController.isSandboxed {
+        if !isSandboxed {
             let fallback = AgentController.logURL
             if let lines = LogTailer.tail(url: fallback) {
                 return (fallback, lines)

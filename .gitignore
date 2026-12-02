@@ -35,6 +35,10 @@ DerivedData/
 .claude/
 extras/**/backup/
 
+# Python
+__pycache__/
+*.py[cod]
+
 # OS
 Thumbs.db
 .DS_Store

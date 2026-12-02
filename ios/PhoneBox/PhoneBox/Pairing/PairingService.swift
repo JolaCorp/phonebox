@@ -17,7 +17,7 @@ enum PairingError: LocalizedError, Equatable {
         case let .badAnswer(computer, status):
             return "\(computer) answered with an unexpected status (\(status))."
         case let .wrongCertificate(computer):
-            return "The computer's certificate does not match the fingerprint in the pairing link, so PhoneBox did not trust it and did not save a token. Start again from the computer's QR code."
+            return "\(computer)'s certificate does not match the fingerprint in the pairing link, so PhoneBox did not trust it and did not save a token. Start again from the computer's QR code."
         case let .malformedAnswer(computer):
             return "\(computer) sent an incomplete pairing answer, so nothing was saved."
         }

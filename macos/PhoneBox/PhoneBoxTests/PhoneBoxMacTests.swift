@@ -175,6 +175,39 @@ final class PhoneBoxMacTests: XCTestCase {
         XCTAssertEqual(lines, ["2026-12-02 23:00:00 info Host: started"])
     }
 
+    func testLogViewReadCurrentPrefersSessionURLOverStaleBookmark() throws {
+        let suiteName = "io.binteca.phonebox.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let oldLog = dir.appendingPathComponent("old.log")
+        let newLog = dir.appendingPathComponent("new.log")
+        let missingLog = dir.appendingPathComponent("missing.log")
+        try Data("old-entry\n".utf8).write(to: oldLog)
+        try Data("new-entry\n".utf8).write(to: newLog)
+
+        try LogBookmarkStore.save(url: oldLog, defaults: defaults)
+
+        // Cold launch (no sessionURL) loads the persisted bookmark.
+        let cold = LogView.readCurrent(sessionURL: nil, defaults: defaults, isSandboxed: true)
+        XCTAssertEqual(cold.url?.standardizedFileURL.path, oldLog.standardizedFileURL.path)
+        XCTAssertEqual(cold.lines, ["old-entry"])
+
+        // Selecting a new sessionURL takes precedence even if an older bookmark remains in defaults.
+        let selected = LogView.readCurrent(sessionURL: newLog, defaults: defaults, isSandboxed: true)
+        XCTAssertEqual(selected.url?.standardizedFileURL.path, newLog.standardizedFileURL.path)
+        XCTAssertEqual(selected.lines, ["new-entry"])
+
+        // An unreadable sessionURL must not silently revert to an unrelated older bookmark.
+        let unreadable = LogView.readCurrent(sessionURL: missingLog, defaults: defaults, isSandboxed: true)
+        XCTAssertNil(unreadable.url)
+        XCTAssertNil(unreadable.lines)
+    }
+
     @MainActor
     func testSandboxedLoopbackURLSessionAndWKWebViewLoadLiveAgent() async throws {
         XCTAssertTrue(AgentController.isSandboxed)
