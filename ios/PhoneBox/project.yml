@@ -1,7 +1,7 @@
 name: PhoneBox
 
 options:
-  bundleIdPrefix: net.oxog.phonebox
+  bundleIdPrefix: io.binteca
   deploymentTarget:
     iOS: "15.0"
   createIntermediateGroups: true
@@ -48,17 +48,19 @@ targets:
         NSLocalNetworkUsageDescription: PhoneBox connects to your paired computer on the local network or Tailscale.
         ITSAppUsesNonExemptEncryption: false
         CFBundleURLTypes:
-          - CFBundleURLName: net.oxog.phonebox.pair
+          - CFBundleURLName: io.binteca.phonebox.pair
             CFBundleTypeRole: Viewer
             CFBundleURLSchemes:
               - phonebox
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: net.oxog.phonebox.ios
+        PRODUCT_BUNDLE_IDENTIFIER: io.binteca.phonebox
         PRODUCT_NAME: PhoneBox
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "5.0"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        DEVELOPMENT_TEAM: 7H64C3G53A
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: NO
         CODE_SIGN_STYLE: Automatic

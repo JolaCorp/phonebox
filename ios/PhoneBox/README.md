@@ -191,7 +191,7 @@ for each attached USB device when the pool has room, and favors the last working
 - A `phonebox://pair?…` link opened from another app launches PhoneBox and lands on the check-code
   confirmation, but only while the pairing screen is showing (first pairing, or **Pair another computer**).
   With a panel on screen the link is ignored; open **Pair another computer** first.
-- No app icon asset catalog is included yet (the Simulator build uses the default icon).
+- The app icon is the desktop icon on a full-bleed square; there are no dark or tinted variants yet.
 - There is no automatic update mechanism, App Store release or TestFlight build.
 - CI builds the Simulator app. A [manual test on an iPhone 16e](https://github.com/ersinkoc/phonebox/issues/604)
   confirmed pairing, panel rendering, and USB-to-Wi-Fi failover with a macOS agent.
