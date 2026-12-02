@@ -16,8 +16,9 @@ targets:
       path: Support/Info.plist
       properties:
         CFBundleDisplayName: PhoneBox
-        CFBundleShortVersionString: "0.1.0"
-        CFBundleVersion: "1"
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
         LSApplicationCategoryType: public.app-category.utilities
         LSMinimumSystemVersion: "14.0"
         NSHumanReadableCopyright: PhoneBox is MIT licensed. Native shell by Binteca.
@@ -30,12 +31,14 @@ targets:
         PRODUCT_NAME: PhoneBox
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
+        DEVELOPMENT_TEAM: 7H64C3G53A
         SWIFT_VERSION: "5.0"
         GENERATE_INFOPLIST_FILE: NO
         CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_ENTITLEMENTS: Support/PhoneBox.entitlements
         ENABLE_HARDENED_RUNTIME: YES
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        # The agent is copied from outside this project directory.
+        # Non-sandboxed dev builds can copy the agent from outside this project directory.
         ENABLE_USER_SCRIPT_SANDBOXING: NO
     postBuildScripts:
       - name: Embed the PhoneBox agent
@@ -43,10 +46,32 @@ targets:
         script: |
           "${SRCROOT}/scripts/embed-agent.sh"
 
+  PhoneBoxTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: PhoneBoxTests
+    dependencies:
+      - target: PhoneBox
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.binteca.phonebox.tests
+        DEVELOPMENT_TEAM: 7H64C3G53A
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Automatic
+
 schemes:
   PhoneBox:
     build:
       targets:
         PhoneBox: all
+        PhoneBoxTests: [test]
     run:
       config: Debug
+    test:
+      config: Debug
+      targets:
+        - PhoneBoxTests
+    archive:
+      config: Release

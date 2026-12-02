@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 
 /// A phone the agent has seen recently (`GET /api/phones`).
@@ -46,6 +47,13 @@ struct UpdateStatus: Decodable, Equatable {
     let status: Status
 }
 
+/// Agent metadata (`GET /api/info`), including where the desktop agent writes its log file.
+struct AgentInfo: Decodable, Equatable {
+    let version: String?
+    let configPath: String?
+    let logPath: String?
+}
+
 /// A pairing attempt (`POST /api/pair/start`). The link holds a one-time code: it is shown as a QR code only.
 struct PairingOffer: Decodable, Equatable {
     let enabled: Bool
@@ -87,6 +95,7 @@ final class AgentController: ObservableObject {
     @Published private(set) var phones: [Phone] = []
     @Published private(set) var lan: LanStatus?
     @Published private(set) var update: UpdateStatus?
+    @Published private(set) var info: AgentInfo?
     /// True when this app started the agent; only then does quitting the app stop it.
     @Published private(set) var ownsAgent = false
     @Published private(set) var now = Date()
@@ -102,13 +111,43 @@ final class AgentController: ObservableObject {
 
     var connectedPhones: [Phone] { phones.filter { $0.isConnected(at: now) } }
 
-    nonisolated static var logURL: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    nonisolated static var isSandboxed: Bool {
+        ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil
+    }
+
+    nonisolated static func missingAgentMessage(sandboxed: Bool) -> String {
+        if sandboxed {
+            return "PhoneBox Agent is not answering on 127.0.0.1:8765. Start the desktop agent (setup.sh) to connect."
+        }
+        return "The PhoneBox agent is not installed"
+    }
+
+    nonisolated static var realHomeDirectoryURL: URL {
+        if let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir {
+            let path = String(cString: dir)
+            if !path.isEmpty {
+                return URL(fileURLWithPath: path, isDirectory: true)
+            }
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+    }
+
+    nonisolated static func defaultLogURL(sandboxed: Bool = isSandboxed) -> URL {
+        if sandboxed {
+            return realHomeDirectoryURL
+                .appendingPathComponent("Library/Application Support/PhoneBox/agent.log")
+        }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("PhoneBox/agent.log")
     }
 
-    /// The agent inside the app bundle, else the copy setup.sh installed.
+    nonisolated static var logURL: URL {
+        defaultLogURL()
+    }
+
+    /// The agent inside the app bundle, else the copy setup.sh installed (non-sandboxed builds only).
     private static var agentExecutable: URL? {
+        guard !isSandboxed else { return nil }
         let bundled = Bundle.main.resourceURL?.appendingPathComponent("agent/PhoneBoxAgent")
         let installed = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("PhoneBox/app/PhoneBoxAgent")
@@ -138,6 +177,7 @@ final class AgentController: ObservableObject {
     }
 
     func restartAgent() {
+        guard state == .running else { return }
         Task {
             state = .starting
             _ = try? await post("/api/restart")
@@ -146,7 +186,7 @@ final class AgentController: ObservableObject {
 
     private func launch() {
         guard let executable = Self.agentExecutable else {
-            state = .stopped("The PhoneBox agent is not installed")
+            state = .stopped(Self.missingAgentMessage(sandboxed: Self.isSandboxed))
             return
         }
         let process = Process()
@@ -188,12 +228,20 @@ final class AgentController: ObservableObject {
         } catch {
             lan = nil
             phones = []
+            update = nil
+            info = nil
             if case .starting = state, process?.isRunning == true { return }
-            if state == .running || state == .starting { state = .stopped("The agent is not answering") }
+            if state == .running || state == .starting {
+                let message = Self.isSandboxed
+                    ? Self.missingAgentMessage(sandboxed: true)
+                    : "The agent is not answering"
+                state = .stopped(message)
+            }
             return
         }
         phones = (try? await get("/api/phones", as: [Phone].self)) ?? phones
         if update == nil { update = try? await get("/api/update", as: UpdateStatus.self) }
+        if info == nil { info = try? await get("/api/info", as: AgentInfo.self) }
     }
 
     // MARK: Pairing

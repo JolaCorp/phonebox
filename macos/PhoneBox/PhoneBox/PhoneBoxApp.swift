@@ -32,6 +32,7 @@ struct PhoneBoxApp: App {
             CommandGroup(after: .appInfo) {
                 Button("Restart Agent") { agent.restartAgent() }
                     .keyboardShortcut("r", modifiers: [.command, .shift])
+                    .disabled(agent.state != .running)
             }
         }
 
@@ -64,6 +65,7 @@ struct MenuBarContent: View {
         Button("Settings…") { show(.settings) }
         Divider()
         Button("Restart Agent") { agent.restartAgent() }
+            .disabled(agent.state != .running)
         Button("Quit PhoneBox") { NSApp.terminate(nil) }
             .keyboardShortcut("q")
     }

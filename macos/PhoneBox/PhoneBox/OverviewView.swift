@@ -8,13 +8,15 @@ struct OverviewView: View {
         Form {
             Section("Agent") {
                 LabeledContent("Status", value: agent.state.label)
-                if let version = agent.update?.status.agentVersion {
+                if let version = agent.update?.status.agentVersion ?? agent.info?.version {
                     LabeledContent("Version", value: version)
                 }
                 if agent.update?.status.agentUpdate == true, let latest = agent.update?.status.latest {
                     LabeledContent("Update available", value: latest)
                 }
-                LabeledContent("Started by", value: agent.ownsAgent ? "This app" : "Login item or another session")
+                if agent.state == .running {
+                    LabeledContent("Started by", value: agent.ownsAgent ? "This app" : "Login item or another session")
+                }
                 Button("Restart Agent") { agent.restartAgent() }
                     .disabled(agent.state != .running)
             }
