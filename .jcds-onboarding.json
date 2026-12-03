@@ -1,0 +1,52 @@
+{
+  "setup": {
+    "kind": "native_app",
+    "name": "phonebox",
+    "suite": "jolacorp",
+    "runtime": "swift",
+    "driver": "native",
+    "repo": "JolaCorp/phonebox",
+    "port": 0,
+    "stages": [
+      "dev"
+    ],
+    "prod_domain": "",
+    "uat_domain": "",
+    "loopback_only": false,
+    "control_plane": false,
+    "static_only": false,
+    "health_path": "",
+    "run_command": "open -a /Applications/PhoneBox.app",
+    "prepare_command": "python3 scripts/testflight-apple.py --platform both --verify-export",
+    "shutdown_command": "",
+    "grace_seconds": 0,
+    "datastore": "none",
+    "data_path": "",
+    "gate_key": "",
+    "required": [],
+    "generated": [],
+    "defaults": {},
+    "imports": [],
+    "secret_stage": "dev",
+    "uat_host": "",
+    "prod_host": "",
+    "administrator": "none"
+  },
+  "project": "/Users/mziwamadoda/Projects/JolaCorp/phonebox",
+  "name": "phonebox",
+  "writes": [
+    "jcds.config",
+    "start.sh if absent",
+    "PREGOLIVE.md if absent",
+    ".env.example if absent",
+    ".gitignore",
+    ".jcds-onboarding.json",
+    "secret-store phonebox:dev"
+  ],
+  "pending": [
+    "Verify the actual CLI/native application build, signing/distribution, source accuracy, device/runtime behavior and release acceptance",
+    "Verify app-private persistent storage and backup/restore where used; never create a hosted service to stand in for a native application",
+    "Publish reviewed source; complete real credential and administrator onboarding if declared; configuration alone is not a release"
+  ],
+  "applied": true
+}

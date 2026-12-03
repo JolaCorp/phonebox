@@ -62,3 +62,11 @@ tools/ui-tests/test-results/
 
 *.log
 *.txt
+.env
+.env.*
+!.env.example
+.pids.json
+.runtime/
+node_modules/
+out/
+logs/

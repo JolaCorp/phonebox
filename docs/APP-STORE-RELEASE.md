@@ -1,0 +1,103 @@
+# PhoneBox — App Store Connect Submission Kit (`io.binteca.phonebox`)
+
+Direct App Store Connect record: **<https://appstoreconnect.apple.com/apps/6842184618>**  
+(Open in **Google Chrome** per Estate Rule #71.)
+
+## Release Identity & Verified Builds
+
+| Field | Value |
+|---|---|
+| **App Name** | PhoneBox |
+| **Bundle ID** | `io.binteca.phonebox` |
+| **Apple App ID (`adamId`)** | `6842184618` |
+| **Team ID** | `7H64C3G53A` |
+| **Platforms** | iOS (15.0+) and macOS (14.0+, Universal `x86_64` + `arm64`) |
+| **Version / Build** | `0.1.0` (`2`) — already uploaded to TestFlight from commit `8cf5485` |
+| **iOS Archive Binary SHA-256** | `789f0af72b4d016b64ecc67d290b8d9c7b9c7d5b930479d5250fead16a4087c2` (`580,304` B) |
+| **macOS Archive Binary SHA-256** | `bca9dfec8534a311217d201692e9fd58800b765bbb432a1e9c23d96d725349ac` (`806,240` B) |
+
+If a newer build (`build 3+`) is ever needed later, run from `Mac17,9`:
+
+```sh
+python3 scripts/testflight-apple.py --platform both --build-number 3 --verify-export --upload
+```
+
+---
+
+## Metadata & Store Listing
+
+- **Primary Category:** Utilities
+- **Support URL:** `https://github.com/JolaCorp/phonebox`
+- **Privacy Policy URL:** `https://github.com/JolaCorp/phonebox/blob/main/PRIVACY.md`
+- **Marketing URL (optional):** `https://github.com/JolaCorp/phonebox`
+- **License / Copyright:** `PhoneBox is MIT licensed. Native shell by Binteca.`
+- **Pricing:** Free (`$0.00`)
+
+### Promotional Text (170 chars max)
+
+> Turn an iPhone or iPad into a customizable local desk panel for your computer — live system metrics, media controls, AI session status, and shortcuts over Wi-Fi or USB.
+
+### Description
+
+> PhoneBox turns your iPhone or iPad into a full-screen desk panel for your computer, running entirely on your local network or over USB — no PhoneBox account, cloud relay, telemetry, or analytics required.
+>
+> Key features:
+> - **Local PC & Mac Monitoring:** CPU, GPU, memory, disk, network throughput, and ping widgets.
+> - **Media & Controls:** Now Playing artwork, transport controls, volume, and customizable shortcut buttons.
+> - **AI & Developer Workflows:** Live session status, quotas, and webhook/automation widgets hosted by your desktop agent.
+> - **Private Local Pairing:** Scan a one-time QR code (or paste a `phonebox://pair` link) with certificate-fingerprint verification and Keychain token storage. Once paired over Wi-Fi or Tailscale, USB connections automatically reuse the same pinned TLS session.
+>
+> **macOS Companion App:** Provides a native window and menu bar item for the free open-source PhoneBox desktop agent (`127.0.0.1:8765`), with one-click QR pairing, settings access, and read-only log inspection.
+
+### Keywords (100 chars max)
+
+> `desk panel,system monitor,mac companion,media controller,shortcuts,dashboard,local network,widgets`
+
+---
+
+## Export Compliance & App Privacy
+
+- **Export Compliance:** Answer **No** to using non-exempt encryption (`ITSAppUsesNonExemptEncryption = false` is set in both iOS and macOS `Info.plist`).
+- **App Privacy (`PrivacyInfo.xcprivacy` & `PRIVACY.md`):**
+  - **Data Collection:** **No, we do not collect data from this app** (`NSPrivacyTracking = false`, `NSPrivacyCollectedDataTypes = []`).
+  - **Required Reason API (`PrivacyInfo.xcprivacy`):** `NSPrivacyAccessedAPICategoryUserDefaults` — Reason **`CA92.1`** (app-only preferences, such as saved log-bookmark / panel state).
+
+---
+
+## Permissions & Entitlements Rationale
+
+- **iOS Camera (`NSCameraUsageDescription`):** Used solely to scan the one-time pairing QR code shown by the PhoneBox desktop agent.
+- **iOS Local Network (`NSLocalNetworkUsageDescription`):** Used to connect directly over HTTPS (certificate-pinned) to the user's paired computer on the local LAN or Tailscale.
+- **macOS App Sandbox (`macos/PhoneBox/Support/PhoneBox.entitlements`):**
+  - `com.apple.security.app-sandbox = true`
+  - `com.apple.security.network.client = true` — Connects to the locally running PhoneBox desktop agent on `127.0.0.1:8765`.
+  - `com.apple.security.files.user-selected.read-only = true` & `com.apple.security.files.bookmarks.app-scope = true` — Lets the user explicitly select and view `~/Library/Application Support/PhoneBox/agent.log` read-only across launches.
+
+---
+
+## App Review Notes (Copy-Paste)
+
+### iOS App Review Notes
+
+> PhoneBox is a local-network companion app and does not use user accounts, cloud logins, or servers operated by the developer.
+>
+> To review pairing and live panel rendering:
+> 1. Install the free open-source PhoneBox desktop agent on a Mac on the same local network (`curl -fsSL https://raw.githubusercontent.com/ersinkoc/phonebox/main/setup.sh | bash`, source at https://github.com/JolaCorp/phonebox) or launch PhoneBox on macOS alongside the desktop agent.
+> 2. Open PhoneBox settings at http://127.0.0.1:8765, enable Wi-Fi & Tailscale under Settings -> General, save, and restart the agent if prompted.
+> 3. Click "Pair a phone over Wi-Fi" to display the one-time QR code and 8-character check code.
+> 4. In the iOS app, grant Camera and Local Network permissions when prompted, scan the QR code, confirm the check code matches, and tap Pair.
+
+### macOS App Review Notes (Important — Companion Architecture)
+
+> PhoneBox for macOS is a sandboxed SwiftUI companion UI (window + menu bar controller) for the open-source PhoneBox desktop agent (https://github.com/JolaCorp/phonebox), which runs as a separate user process on http://127.0.0.1:8765.
+>
+> Note on Mac App Review: Because the macOS app runs inside the Mac App Sandbox and communicates over loopback (`127.0.0.1:8765`) with the separately installed PhoneBox desktop agent (`setup.sh`), please ensure the desktop agent is running during review (it requires no account or login). If reviewers launch PhoneBox.app without the background agent running, the Overview tab explicitly displays instructions to start the desktop agent (`setup.sh`) on `127.0.0.1:8765`, and the Log tab prompts for a user-selected read-only file bookmark (`agent.log`).
+
+---
+
+## Screenshots Checklist (Manual in App Store Connect)
+
+Reference layouts exist in `docs/screenshots/` for inspiration, but App Store Connect requires exact device-resolution screenshots captured from the live iOS and macOS apps:
+
+- **iOS:** iPhone 6.9" (`1320×2868` or `1290×2796`) / 6.7" display screenshots (unpaired QR pairing screen + connected live panel pages).
+- **macOS:** 16:10 desktop screenshots (`1280×800`, `1440×900`, `2560×1600`, or `2880×1800`) showing Overview, Pair a Phone (QR code), Settings, and Log view.
