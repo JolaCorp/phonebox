@@ -19,6 +19,7 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.BatteryManager
 import android.os.SystemClock
 import android.os.Bundle
@@ -145,11 +146,60 @@ class MainActivity : Activity(), SensorEventListener {
     private var standbyPowerReceiver: BroadcastReceiver? = null
     private var standbyUsbReceiver: BroadcastReceiver? = null
     private var standbyScreenReceiver: BroadcastReceiver? = null
+    private var screenWakeLock: PowerManager.WakeLock? = null
+
+    /** Allow PhoneBox to stay visible and prevent the lock screen from engaging while keep-awake is active. */
+    private fun applyLockScreenPolicy(keepAwake: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(keepAwake)
+            setTurnScreenOn(keepAwake)
+        } else {
+            @Suppress("DEPRECATION")
+            val lockFlags = WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
+                WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
+            if (keepAwake) window.addFlags(lockFlags) else window.clearFlags(lockFlags)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireScreenWakeLock() {
+        if (standbyDestroyed || destroyed) return
+        try {
+            val wakeLock = screenWakeLock ?: (getSystemService(Context.POWER_SERVICE) as? PowerManager)
+                ?.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ON_AFTER_RELEASE, "PhoneBox:KeepScreenAwake")
+                ?.apply { setReferenceCounted(false) }
+                ?.also { screenWakeLock = it }
+            if (wakeLock != null && !wakeLock.isHeld) {
+                wakeLock.acquire()
+            }
+        } catch (e: Exception) {
+            Log.w("PhoneBox", "wake lock acquire failed: $e")
+        }
+    }
+
+    private fun releaseScreenWakeLock() {
+        try {
+            val wakeLock = screenWakeLock
+            if (wakeLock != null && wakeLock.isHeld) {
+                wakeLock.release()
+            }
+        } catch (e: Exception) {
+            Log.w("PhoneBox", "wake lock release failed: $e")
+        } finally {
+            screenWakeLock = null
+        }
+    }
 
     /** The panel may hold the display on while it believes the computer is running, or while standby is off. */
     private fun standbyApplyKeepAwake() {
-        if (standbyMode == "off" || standbyHostAlive) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val keepAwake = ScreenKeepAwakePolicy.shouldKeepScreenAwake(standbyMode, standbyHostAlive)
+        if (keepAwake) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (hasWeb) web.keepScreenOn = keepAwake
+        applyLockScreenPolicy(ScreenKeepAwakePolicy.shouldShowOverLockScreen(standbyMode, standbyHostAlive))
+        if (ScreenKeepAwakePolicy.shouldHoldForegroundWakeLock(standbyMode, standbyHostAlive, resumed)) acquireScreenWakeLock()
+        else releaseScreenWakeLock()
         // The new window attributes have to be pushed at WindowManager again: a static page never relayouts on its
         // own, so after clearFlags the old keep-awake wakelock would linger and the screen would never sleep
         // (measured on Android 11). One layout request is enough - the traversal follows.
@@ -432,7 +482,7 @@ class MainActivity : Activity(), SensorEventListener {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        standbyApplyKeepAwake()
         link = AgentLink(this)
         // once per process, not per activity, on a thread of its own: this activity's executor may be shut down before it runs
         if (lastRunLogged.compareAndSet(false, true)) Thread({ logLastRun() }, "fd-last-run").apply { isDaemon = true }.start()
@@ -460,6 +510,7 @@ class MainActivity : Activity(), SensorEventListener {
             return
         }
         web.setBackgroundColor(0xFF000000.toInt())
+        web.keepScreenOn = ScreenKeepAwakePolicy.shouldKeepScreenAwake(standbyMode, standbyHostAlive)
         setContentView(web)
 
         with(web.settings) {
@@ -673,7 +724,10 @@ class MainActivity : Activity(), SensorEventListener {
     }
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) hideSystemUi()
+        if (hasFocus) {
+            hideSystemUi()
+            standbyApplyKeepAwake()
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -797,8 +851,9 @@ class MainActivity : Activity(), SensorEventListener {
     override fun onResume() {
         super.onResume()
         ClipboardService.sync(applicationContext) // Phone bridge: starts, stops or reconnects it to match the switch
-        if (!hasWeb) return
         resumed = true
+        standbyApplyKeepAwake()
+        if (!hasWeb) return
         if (standbyMode != "off") {
             standbyHandler.removeCallbacks(standbyTick)
             standbyHandler.post(standbyTick)
@@ -839,6 +894,7 @@ class MainActivity : Activity(), SensorEventListener {
             resumed = false
             torch.set(false)
         }
+        releaseScreenWakeLock()
         link.searchesAutomatically = false
         PhoneMediaMonitor.onChange = null
         dictation.cancel(0) // the microphone is never left open behind another app or a dark screen
@@ -858,6 +914,7 @@ class MainActivity : Activity(), SensorEventListener {
         resumed = false
         PhoneMediaMonitor.onChange = null
         standbyDestroyed = true
+        releaseScreenWakeLock()
         standbyHandler.removeCallbacks(standbyTick)
         standbyPowerReceiver?.let { runCatching { unregisterReceiver(it) } }
         standbyUsbReceiver?.let { runCatching { unregisterReceiver(it) } }
