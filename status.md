@@ -1,25 +1,29 @@
 # PhoneBox — Project Status
 
 **Updated:** 2026-12-03  
-**JCDS Kind:** `native_app` (`disabled: true`, suite `jolacorp`, `"released": true` for TestFlight `0.1.0 (2)`)  
+**JCDS Kind:** `native_app` (`disabled: true`, suite `jolacorp`, `"released": true` for TestFlight `0.1.0`)  
 **Repository:** `https://github.com/JolaCorp/phonebox` (upstream `https://github.com/ersinkoc/phonebox`)  
-**GitLab Mirror:** `jolacorp/phonebox` (`git@gitlab.binteca.io:jolacorp/phonebox.git`)
+**GitLab Mirror:** `jolacorp/phonebox` (ID `131`, `git@gitlab.binteca.io:jolacorp/phonebox.git`, synced `59/59` refs)
 
 ## What Is Done & Verified
 
 - **Apple Apps (`io.binteca.phonebox`, App ID `6842184618`, Team `7H64C3G53A`):**
-  - **iOS Companion `0.1.0 (2)`** (`ios/PhoneBox`): SwiftUI + `WKWebView` wrapper bundling `android/app/src/main/assets/www` via `PanelShim.js`, QR/deep-link pairing (`phonebox://pair`), TLS certificate pinning, Keychain token custody, and `usbmuxd` loopback USB relay. Archived `2026-12-02T22:22:11Z` and uploaded to TestFlight `2026-12-02T22:24:15Z` from source `8cf5485` (`PhoneBox` binary `580,304` B, SHA-256 `789f0af72b4d016b64ecc67d290b8d9c7b9c7d5b930479d5250fead16a4087c2`, `arm64`, `codesign` clean).
-  - **macOS Desktop Shell `0.1.0 (2)`** (`macos/PhoneBox`): Sandboxed SwiftUI window + MenuBarExtra app (Overview, QR pairing, Settings WebView, security-scoped `agent.log` reader) attaching to local `PhoneBoxAgent` on `127.0.0.1:8765`. Archived `2026-12-02T22:24:27Z` and uploaded to TestFlight `2026-12-02T22:26:36Z` from source `8cf5485` (`PhoneBox` binary `806,240` B, SHA-256 `bca9dfec8534a311217d201692e9fd58800b765bbb432a1e9c23d96d725349ac`, `x86_64`/`arm64`, `codesign` clean).
+  - **iOS Companion (`ios/PhoneBox`):** SwiftUI + `WKWebView` wrapper bundling `android/app/src/main/assets/www` via `PanelShim.js`, QR/deep-link pairing (`phonebox://pair`), TLS certificate pinning, Keychain token custody, and `usbmuxd` loopback USB relay.
+    - **`0.1.0 (2)`** (source `8cf5485`, `arm64`): archived `2026-12-02T22:22:11Z`, uploaded `2026-12-02T22:24:15Z` (`b165b496-9715-4285-bae2-bf7c66efcffa`), binary `580,304` B, SHA-256 `789f0af72b4d016b64ecc67d290b8d9c7b9c7d5b930479d5250fead16a4087c2`.
+    - **`0.1.0 (3)`** (source `8e919ff`, `arm64`): `--verify-export` `EXPORT SUCCEEDED`, binary SHA-256 `9e57677fcbe98b6fcc933ae80c6d57ee3fd0a50ef91100dedac11b7433726dc4`, uploaded `2026-12-03T18:21:09Z` (`8bbbfaef-6b43-4d7d-99a5-5e0411ee43cd`).
+  - **macOS Desktop Shell (`macos/PhoneBox`):** Sandboxed SwiftUI window + MenuBarExtra app (Overview, QR pairing, Settings WebView, security-scoped `agent.log` reader) attaching to local `PhoneBoxAgent` on `127.0.0.1:8765`.
+    - **`0.1.0 (2)`** (source `8cf5485`, `x86_64`/`arm64`): archived `2026-12-02T22:24:27Z`, uploaded `2026-12-02T22:26:36Z` (`8239687f-a804-4dc5-9413-939255942c17`), binary `806,240` B, SHA-256 `bca9dfec8534a311217d201692e9fd58800b765bbb432a1e9c23d96d725349ac`.
+    - **`0.1.0 (3)`** (source `8e919ff`, `x86_64`/`arm64`): `--verify-export` `EXPORT SUCCEEDED`, binary SHA-256 `874d9d6572ac18eae777f11bbcfab48b51e09848492956bf278b25ad716d0ead`, uploaded `2026-12-03T18:24:36Z` (`e67c8558-fafe-4411-8b3d-e1e128c6d527`).
   - **Installed Mac TestFlight Build:** `/Applications/PhoneBox.app` (`0.1.0 (2)`, `Contents/MacOS/PhoneBox` `806,512` B, SHA-256 `4729f31edf9355ec067caad8a65989ebb8b7e91130cb910a1dc8f399a94ca7d3`, `codesign` clean), verified running on `MacBook-Pro` (`Mac17,9`) with `0` crash reports.
 - **Desktop Agent & Live Device Pairing (`2026-12-03`):**
   - `PhoneBoxAgent` `0.10.9` running via `~/Library/LaunchAgents/net.oxog.phonebox.agent.plist` (`http://127.0.0.1:8765`, HTTPS listener on port `8766`, check code `404C ADCF`).
   - Live `GET /api/phones` verified paired `iOS 27.2.1 iPhone` (`id: bc9726984fa9`) over `Wi-Fi` alongside `HUAWEI MGA-LX3` (`id: 099dba1d66cd`) over `USB`.
 - **Unit & Script Tests (`2026-12-03`):**
   - `scripts/test_testflight_apple.py`: `5/5` passed.
-  - `ios/PhoneBox/PhoneBoxKit`: `33/33` passed.
-  - `macos/PhoneBox` (`PhoneBoxTests`): `13/13` passed against live local agent.
+  - `ios/PhoneBox/PhoneBoxKit`: `33/33` passed (`8cf5485` and `8e919ff`).
+  - `macos/PhoneBox` (`PhoneBoxTests`): `13/13` passed against live local agent (`8cf5485` and `8e919ff`).
 - **JCDS Onboarding & Git:**
-  - Onboarded via `jcds project-init` as `native_app` under `jolacorp`; `native-shell` (`8cf5485`) merged into `main`; App Store Connect submission kit added at [docs/APP-STORE-RELEASE.md](docs/APP-STORE-RELEASE.md).
+  - Onboarded via `jcds project-init` as `native_app` under `jolacorp`; `native-shell` (`8cf5485`) merged into `main`, branches cleaned up on `JolaCorp/phonebox`, and GitLab mirror `jolacorp/phonebox` (ID `131`) initialized and synced (`59/59` refs).
 
 ## Technical Architecture
 
@@ -29,6 +33,6 @@
 
 ## Outstanding / Next
 
-- Submit `0.1.0 (2)` (iOS & macOS) for App Store Review in App Store Connect (`https://appstoreconnect.apple.com/apps/6842184618`) in Google Chrome using [docs/APP-STORE-RELEASE.md](docs/APP-STORE-RELEASE.md).
-- Complete GitLab `jolacorp/phonebox` SSH sync once `172.29.82.1:22` is reachable (if not already synced).
-- Future upstream `ersinkoc/phonebox` sync (`0.10.9+`) when ready for next release bump.
+- Install `0.1.0 (3)` from TestFlight on Mac & iPhone once App Store Connect marks build `3` **Ready to Test** (Rule #69).
+- Submit `0.1.0` (`3` or `2`) for App Store Review in App Store Connect (`https://appstoreconnect.apple.com/apps/6842184618`) in Google Chrome using [docs/APP-STORE-RELEASE.md](docs/APP-STORE-RELEASE.md).
+- Future upstream `ersinkoc/phonebox` sync (`0.10.9+`) when ready for next release bump (`build 4+`).
