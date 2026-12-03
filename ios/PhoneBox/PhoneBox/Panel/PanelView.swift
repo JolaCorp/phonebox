@@ -80,6 +80,13 @@ struct PanelView: UIViewRepresentable {
                 injectionTime: .atDocumentStart,
                 forMainFrameOnly: true
             ))
+            // Lift portrait page dots off the bottom edge, keep cards clear of #dots (including paused border and
+            // custom pagePadding), and suppress the leaked status-LED box-shadow on #dots .dot.on.
+            controller.addUserScript(WKUserScript(
+                source: Self.layoutAdjustmentScript,
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: true
+            ))
             controller.addScriptMessageHandler(proxyHandler, contentWorld: .page, name: PanelProxyHandler.messageName)
 
             let webView = WKWebView(frame: .zero, configuration: configuration)
@@ -134,6 +141,25 @@ struct PanelView: UIViewRepresentable {
             let data = (try? JSONSerialization.data(withJSONObject: Locale.preferredLanguages)) ?? Data("[]".utf8)
             return String(data: data, encoding: .utf8) ?? "[]"
         }
+
+        private static let layoutAdjustmentScript = """
+            (function () {
+              if (document.getElementById('pb-ios-layout')) return;
+              var style = document.createElement('style');
+              style.id = 'pb-ios-layout';
+              style.textContent = [
+                '#dots .dot.on:not(.aim) { box-shadow: none; }',
+                '#dots.pagebar .dot:focus-visible { box-shadow: inset 0 0 0 1.5px var(--accent, #fff); }',
+                'body:not(.controls-top):not(.pagebar-docked):not(.dots-hidden) .page { padding-bottom: 26px !important; }',
+                'body.controls-top:not(.pagebar-docked):not(.dots-hidden) .page { padding-top: 26px !important; }',
+                '@media (orientation: portrait) {',
+                '  body:not(.controls-top):not(.pagebar-docked):not(.dots-hidden) #dots:not(.pagebar) { bottom: 10px; }',
+                '  body:not(.controls-top):not(.pagebar-docked):not(.dots-hidden) .page { padding-bottom: 38px !important; }',
+                '}'
+              ].join('\\n');
+              (document.head || document.documentElement).appendChild(style);
+            })();
+            """
 
         func webView(
             _ webView: WKWebView,
