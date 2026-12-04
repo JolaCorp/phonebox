@@ -22,8 +22,16 @@ Release scope: **`io.binteca.phonebox`** (`adamId` `6842184618`, Team `7H64C3G53
 - [x] **macOS desktop app launch & live agent attach:** Launched `/Applications/PhoneBox.app` (PID `45746`, `System Events` `frontmost: true`, `1` window, `0` crash reports) attaching to `PhoneBoxAgent` `0.10.9` (`127.0.0.1:8765`, LAN HTTPS `:8766`, check code `404C ADCF`).
 - [x] **Physical iPhone pairing acceptance:** Operator Charles paired his iPhone with the MacBook Pro and confirmed pairing success (`2026-12-03`); live `GET http://127.0.0.1:8765/api/phones` returned `id="bc9726984fa9"`, `model="iOS 27.2.1 iPhone"`, `via="Wi-Fi"` (alongside `HUAWEI MGA-LX3` via `USB`).
 
+## Desktop Agent & Huawei EMUI WebView Fix (2026-12-04, `Mac17,9`)
+
+- [x] **Upstream `v0.10.10` merge & WebView fix (`57161af`, `3c089bf`):** Merged `ersinkoc/phonebox` `v0.10.10` preserving local iOS/macOS/Android changes (`d432a18`) and fixed `WebViewDoctor` / `settings.html` / Android `WebViewHeader` for OS-locked `com.huawei.webview`.
+- [x] **`PhoneBox.Agent.Tests` (`dotnet@10` `10.0.404` on `3c089bf`):** `4,943/4,943` passed (`0` failures, `0` skipped, including `24/24` `WebViewDoctorTests`, executed with `SIGHUP=SIG_DFL` for `HangupGuardTests`).
+- [x] **Installed `osx-arm64` `PhoneBoxAgent 0.10.10`:** Published single-file binary to `~/Library/Application Support/PhoneBox/app/PhoneBoxAgent` (`codesign` ad-hoc clean, SHA-256 `7e62ea2443265f38874a3e1faf916ad85ffc180e6212e05d9f3e1c2b823c2c08`) and verified running via `net.oxog.phonebox.agent`.
+- [x] **Live `HUAWEI MGA-LX3` USB acceptance (no GBox/GMS):** `GET http://127.0.0.1:8765/api/info` and `GET http://127.0.0.1:8765/api/phones` returned `version: "0.10.10"`, `HUAWEI MGA-LX3` over `USB` (`webView: "com.huawei.webview/14.0.2.322"`, `viewport: 802×360`), and `webviewProblem: null`, with `0` new `WebView:` warnings in `agent.log`.
+
 ## Pending Operator / Downstream Gates
 
 - [ ] **TestFlight install of iOS `0.1.0 (4)` & macOS `0.1.0 (3)` (Rule #69):** Once App Store Connect processes iOS build `4` (and macOS build `3`) to **Ready to Test**, install from TestFlight on iPhone & Mac.
 - [ ] **App Store Connect public release submission:** Operator reviews metadata, uploads platform screenshots, and submits `0.1.0` (`4` on iOS, `3` or `2` on macOS) for App Review in Google Chrome at `https://appstoreconnect.apple.com/apps/6842184618` using [docs/APP-STORE-RELEASE.md](docs/APP-STORE-RELEASE.md).
-- [ ] **Optional upstream sync:** Review upstream `ersinkoc/phonebox` changes after `ca6c102` (such as agent `0.10.9`) before bumping to a future `0.1.1` / `1.0.0` (`build 5+`).
+- [ ] **Android APK CI build (`vm-linux/arch-desktop`, Rules #52 & #60):** Build and install updated Android APK including `d432a18` (keep-awake) and `3c089bf` (`WebViewHeader` / `__phoneboxOsWebView`).
+- [ ] **Future upstream sync (`0.10.11+`):** Track upstream `ersinkoc/phonebox` releases after `v0.10.10` before bumping Apple shells to `0.1.1` / `1.0.0` (`build 5+`).

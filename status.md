@@ -1,6 +1,6 @@
 # PhoneBox — Project Status
 
-**Updated:** 2026-12-03  
+**Updated:** 2026-12-04  
 **JCDS Kind:** `native_app` (`disabled: true`, suite `jolacorp`, `"released": true` for TestFlight `0.1.0`)  
 **Repository:** `https://github.com/JolaCorp/phonebox` (upstream `https://github.com/ersinkoc/phonebox`)  
 **GitLab Mirror:** `jolacorp/phonebox` (ID `131`, `git@gitlab.binteca.io:jolacorp/phonebox.git`, synced `59/59` refs)
@@ -16,11 +16,14 @@
     - **`0.1.0 (2)`** (source `8cf5485`, `x86_64`/`arm64`): archived `2026-12-02T22:24:27Z`, uploaded `2026-12-02T22:26:36Z` (`8239687f-a804-4dc5-9413-939255942c17`), binary `806,240` B, SHA-256 `bca9dfec8534a311217d201692e9fd58800b765bbb432a1e9c23d96d725349ac`.
     - **`0.1.0 (3)`** (source `8e919ff`, `x86_64`/`arm64`): `--verify-export` `EXPORT SUCCEEDED`, binary SHA-256 `874d9d6572ac18eae777f11bbcfab48b51e09848492956bf278b25ad716d0ead`, uploaded `2026-12-03T18:24:36Z` (`e67c8558-fafe-4411-8b3d-e1e128c6d527`).
   - **Installed Mac TestFlight Build:** `/Applications/PhoneBox.app` (`0.1.0 (2)`, `Contents/MacOS/PhoneBox` `806,512` B, SHA-256 `4729f31edf9355ec067caad8a65989ebb8b7e91130cb910a1dc8f399a94ca7d3`, `codesign` clean), verified running on `MacBook-Pro` (`Mac17,9`) with `0` crash reports.
-- **Desktop Agent & Live Device Pairing (`2026-12-03`):**
-  - `PhoneBoxAgent` `0.10.9` running via `~/Library/LaunchAgents/net.oxog.phonebox.agent.plist` (`http://127.0.0.1:8765`, HTTPS listener on port `8766`, check code `404C ADCF`).
-  - Live `GET /api/phones` verified paired `iOS 27.2.1 iPhone` (`id: bc9726984fa9`) over `Wi-Fi` alongside `HUAWEI MGA-LX3` (`id: 099dba1d66cd`) over `USB`.
-- **Unit & Script Tests (`2026-12-03`):**
-  - `scripts/test_testflight_apple.py`: `5/5` passed.
+- **Desktop Agent & Live Device Pairing (`2026-12-04`):**
+  - Upstream `ersinkoc/phonebox` `v0.10.10` merged (`57161af`), preserving all local iOS/macOS shells and Android keep-awake (`d432a18`) alongside the Huawei EMUI WebView fix (`3c089bf`).
+  - Self-contained single-file `osx-arm64` `PhoneBoxAgent` `0.10.10` rebuilt with `dotnet@10` (`10.0.404`), ad-hoc signed, and installed at `~/Library/Application Support/PhoneBox/app/PhoneBoxAgent` (SHA-256 `7e62ea2443265f38874a3e1faf916ad85ffc180e6212e05d9f3e1c2b823c2c08`) running via `~/Library/LaunchAgents/net.oxog.phonebox.agent.plist` (`http://127.0.0.1:8765`, HTTPS listener on port `8766`, check code `404C ADCF`).
+  - Live `GET /api/info` and `GET /api/phones` (`2026-12-04`) verified `HUAWEI MGA-LX3` (`id: 099dba1d66cd`, `via: USB`, `webView: com.huawei.webview/14.0.2.322`, `viewport: 802×360`) reports `webviewProblem: null` without installing GBox or GMS; earlier `2026-12-03` acceptance also verified paired `iOS 27.2.1 iPhone` (`id: bc9726984fa9`) over `Wi-Fi`.
+- **Unit & Script Tests (`2026-12-03` – `2026-12-04`):**
+  - `agent/PhoneBox.Agent.Tests` (`dotnet@10` `10.0.404`, `3c089bf`): `4,943/4,943` passed (`0` failures, `0` skipped, including `24/24` `WebViewDoctorTests`; run with `SIGHUP=SIG_DFL` for `HangupGuardTests`).
+  - Not run locally: Android Gradle / `tools/test-agent-stream.py` (no cached `kotlin-compiler-embeddable:2.0.21`) and Playwright UI tests (`tools/ui-tests/node_modules` absent).
+  - `scripts/test_testflight_apple.py`: `5/5` passed (`2026-12-03`).
   - `ios/PhoneBox/PhoneBoxKit`: `45/45` passed (`5fdc921`, `0` warnings with `-warnings-as-errors`; `33/33` earlier on `8cf5485` and `8e919ff`).
   - `macos/PhoneBox` (`PhoneBoxTests`): `13/13` passed against live local agent (`8cf5485` and `8e919ff`).
   - **iOS Simulator XCUITest (`5fdc921` on `iPhone 18 Pro`):** Verified 44 pt safe-area reclaim in portrait (`y = 62.0`), hittable `⋯` button (`(344, 9, 44, 44)` portrait, `(812, 24, 44, 44)` landscape) opening `Paired computers`, and bottom `#dots` clearance.
@@ -37,4 +40,5 @@
 
 - Install iOS `0.1.0 (4)` and macOS `0.1.0 (3)` from TestFlight on iPhone & Mac once App Store Connect marks them **Ready to Test** (Rule #69).
 - Submit `0.1.0` (`4` on iOS, `3` or `2` on macOS) for App Store Review in App Store Connect (`https://appstoreconnect.apple.com/apps/6842184618`) in Google Chrome using [docs/APP-STORE-RELEASE.md](docs/APP-STORE-RELEASE.md).
-- Future upstream `ersinkoc/phonebox` sync (`0.10.9+`) when ready for next release bump (`build 5+`).
+- Build and install the updated Android APK (`d432a18` keep-awake + `3c089bf` `WebViewHeader`) via `vm-linux/arch-desktop` GitLab CI per estate Rules #52 and #60.
+- Track future upstream `ersinkoc/phonebox` releases (`0.10.11+`) when ready for next release bump (`build 5+`); note `config.json` `updates.auto: true` points to `ersinkoc/phonebox`.

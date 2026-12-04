@@ -19,6 +19,8 @@
 
 ## Phase 3 — Upstream Sync & Next Build (`0.1.1` / `1.0.0`, `build 5+`)
 
-- [ ] Review and merge upstream `ersinkoc/phonebox` updates (`0.10.9+`) cleanly onto `JolaCorp/phonebox` `main`.
-- [ ] Bump marketing/build version (`--build-number 5` or higher) and validate via `cd /Users/mziwamadoda/Projects/JolaCorp/phonebox && python3 scripts/testflight-apple.py --platform both --build-number 5 --verify-export --upload`.
-- [ ] Keep GitLab mirror `jolacorp/phonebox` synchronized with `JolaCorp/phonebox` `main`.
+- [x] Merge upstream `ersinkoc/phonebox` `v0.10.10` (`57161af`) cleanly onto `JolaCorp/phonebox` `main`.
+- [x] Land Android keep-awake (`d432a18`) and Huawei EMUI WebView fix (`3c089bf`), rebuild local `osx-arm64` `PhoneBoxAgent 0.10.10`, and verify live `HUAWEI MGA-LX3` connection (`webviewProblem: null`).
+- [ ] Build the updated Android APK (`d432a18` + `3c089bf`) via `vm-linux/arch-desktop` GitLab CI (Rules #52/#60) when ready.
+- [ ] Bump marketing/build version (`--build-number 5` or higher) and validate Apple shells via `cd /Users/mziwamadoda/Projects/JolaCorp/phonebox && python3 scripts/testflight-apple.py --platform both --build-number 5 --verify-export --upload`.
+- [ ] Keep GitLab mirror `jolacorp/phonebox` and GitHub fork `JolaCorp/phonebox` synchronized with `main`.

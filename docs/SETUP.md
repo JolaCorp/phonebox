@@ -449,6 +449,13 @@ This worked on a GT-P5200 with LineageOS 14.1 (Android 7.1.2), where Chrome 101 
 there is no newer WebView for these devices.
 </details>
 
+<details><summary><b>On a Huawei EMUI / HMS phone the system WebView reports version 14 or 15 instead of Chromium.</b></summary>
+
+Huawei's built-in `com.huawei.webview` reports EMUI's own app version (for example `14.0.2.322`, which bundles Chromium `99.0.4844.88`) rather than the Chromium milestone. On stock unrooted EMUI devices without GBox or Google Mobile Services, `WebViewUpdater` locks WebView to system-signed providers so Google Play WebView or Chrome cannot be selected in Developer options.
+
+PhoneBox recognizes `com.huawei.webview` automatically without requiring GBox or Google Play WebView, suppresses the Google Play banner for OS-locked vendor WebViews, and uses `style.css` `@supports not` fallbacks when the engine is older than Chromium 105. Only if the underlying engine is genuinely older than Chromium 80 should you update EMUI or Huawei WebView via **Settings › System & updates** or **Huawei AppGallery**.
+</details>
+
 <details><summary><b>I want the volume keys to change the phone's volume.</b></summary>
 
 Turn off **Settings › General › Display › The phone's volume keys switch pages**.
