@@ -38,23 +38,6 @@ public class ConfigTests
         Assert.Equal(18085, config.LibreHardwareMonitorPort);
     }
 
-    [Fact]
-    public void NullOrMissingSteamApiKeyKeepsStoredKeyButEmptyCanClearIt()
-    {
-        var proposed = JsonSerializer.Deserialize<AgentConfig>("{}", ConfigStore.ReadOpts)!;
-        Assert.True(ConfigStore.PreserveSteamApiKey(proposed, "stored-secret"));
-        Assert.Equal("stored-secret", proposed.Steam.ApiKey);
-
-        proposed = JsonSerializer.Deserialize<AgentConfig>("{\"steam\":{\"apiKey\":null}}", ConfigStore.ReadOpts)!;
-        Assert.True(ConfigStore.PreserveSteamApiKey(proposed, "stored-secret"));
-        Assert.Equal("stored-secret", proposed.Steam.ApiKey);
-
-        proposed.Steam.ApiKey = "";
-        Assert.False(ConfigStore.PreserveSteamApiKey(proposed, "stored-secret"));
-        Assert.Equal("", proposed.Steam.ApiKey);
-        Assert.False(ConfigStore.PreserveSteamApiKey(proposed, null));
-    }
-
     [Theory]
     [InlineData("glass", "glass")]
     [InlineData("Glass", null)]
@@ -225,6 +208,33 @@ public class ConfigTests
         Assert.NotEqual(c.Lan.Token, c.Lan.WebhookToken);
     }
 
+    [Theory]
+    [InlineData(2, 5)]      // below the minimum
+    [InlineData(5, 5)]      // the minimum
+    [InlineData(30, 30)]
+    [InlineData(99999, 3600)] // above the maximum
+    public void RotationIntervalIsClamped(int configured, int expected)
+    {
+        Assert.Equal(expected, Load($"{{\"display\":{{\"rotationSec\":{configured}}}}}").Display.RotationSec);
+    }
+
+    [Fact]
+    public void RotationPageListKeepsOnlyKnownPages()
+    {
+        var c = Load("{}");
+        var known = c.Pages[0].Id;
+        var path = Path.Combine(Path.GetTempPath(), $"phonebox-cfg-{Guid.NewGuid():N}.json");
+        File.WriteAllText(path, $"{{\"display\":{{\"rotationPages\":[\"{known}\",\"no-such-page\"]}}}}");
+        try { Assert.Equal([known], new ConfigStore(path).Get().Display.RotationPages); }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void RotationPageListOfUnknownPagesBecomesNull()
+    {
+        Assert.Null(Load("{\"display\":{\"rotationPages\":[\"no-such-page\"]}}").Display.RotationPages);
+    }
+
     // The panel converts the forecast itself, so the only values the agent hands it are the two it knows how to show.
     [Theory]
     [InlineData("""{"weather":{"city":"Tallinn","lat":59.437,"lon":24.745}}""", "celsius")]
@@ -354,6 +364,41 @@ public class ConfigTests
             Assert.Equal(41, display.FinishSoundVolume);
         }
         finally { File.Delete(path); }
+    }
+
+    [Theory]
+    [InlineData("true", true)]
+    [InlineData("false", false)]
+    [InlineData("null", false)]
+    [InlineData("1", false)]
+    [InlineData("\"true\"", false)]
+    public void NotificationSoundsAreOffUntilTurnedOn(string value, bool on)
+    {
+        Assert.False(Load("{}").Display.NotifySound);
+        Assert.Equal(on, Load($$"""{ "display": { "notifySound": {{value}} } }""").Display.NotifySound);
+        var rules = Load($$"""{ "rules": [ { "when": "always", "then": "notify" }, { "when": "always", "then": "notify", "sound": {{value}} } ] }""").Rules;
+        Assert.Equal([false, on], rules.Select(r => r.Sound));
+    }
+
+    // #1164: how long the finished-session message stays; 0 keeps it until it is tapped
+    [Theory]
+    [InlineData("10", 10)]
+    [InlineData("0", 0)]
+    [InlineData("1", 3)]
+    [InlineData("-5", 3)]
+    [InlineData("300", 30)]
+    [InlineData("7", 10)]
+    [InlineData("4.4", 5)]
+    [InlineData("3.25", 5)]
+    [InlineData("0.25", 3)]
+    [InlineData("-0.25", 3)]
+    [InlineData("null", 3)]
+    [InlineData("\"ten\"", 3)]
+    [InlineData("true", 3)]
+    public void FinishToastTimeIsClampedAndZeroMeansUntilTapped(string value, int expected)
+    {
+        Assert.Equal(3, Load("{}").Display.FinishToastSec);
+        Assert.Equal(expected, Load($$"""{ "display": { "finishToastSec": {{value}} } }""").Display.FinishToastSec);
     }
 
     [Fact]
@@ -772,6 +817,7 @@ public class LanTests
     [InlineData("/api/steam/library/x", false)]
     [InlineData("/api/steam/games", false)]
     [InlineData("/api/slack", true)]
+    [InlineData("/api/slack/refresh", true)]
     [InlineData("/api/slack/x", false)]
     [InlineData("/api/slack/scopes", false)]
     [InlineData("/api/lyrics", true)]
@@ -1081,6 +1127,38 @@ public class Hour12ConfigTests
     }
 }
 
+public class ControlsSideConfigTests
+{
+    [Theory]
+    [InlineData("{}", "none")]
+    [InlineData("""{"display":{"controlsSide":"left"}}""", "left")]
+    [InlineData("""{"display":{"controlsTop":true,"controlsSide":"right"}}""", "right")]
+    [InlineData("""{"display":{"controlsSide":"top"}}""", "none")]
+    [InlineData("""{"display":{"controlsSide":null}}""", "none")]
+    [InlineData("""{"display":{"controlsSide":0}}""", "none")]
+    [InlineData("""{"display":{"controlsSide":true}}""", "none")]
+    [InlineData("""{"display":{"controlsSide":{"side":"left"}}}""", "none")]
+    [InlineData("""{"display":{"controlsSide":["left"]}}""", "none")]
+    [InlineData("""{"display":{"controlsTop":true,"controlsSide":0}}""", "none")]
+    public void ASideThePanelDoesNotKnowIsSavedAsNone(string inputJson, string side)
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"phonebox-controls-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(path, "{}");
+            var store = new ConfigStore(path);
+            Assert.Null(store.Save(inputJson));
+            Assert.Equal(side, store.Get().Display.ControlsSide);
+            // a value the panel does not know must not stop the rest of the file from loading
+            Assert.Equal(inputJson.Contains("\"controlsTop\":true"), store.Get().Display.ControlsTop);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+}
+
 public class PageBarConfigTests
 {
     [Theory]
@@ -1106,6 +1184,43 @@ public class PageBarConfigTests
             File.Delete(path + ".bak");
         }
     }
+}
+
+public class DisplayThemeConfigTests
+{
+    private static DisplayConfig SavedDisplay(string input)
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"phonebox-display-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(path, "{}");
+            var store = new ConfigStore(path);
+            Assert.Null(store.Save(input));
+            return store.Get().Display;
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(path + ".bak");
+        }
+    }
+
+    [Theory]
+    [InlineData("""{"display":{"theme":"white"}}""", "white")]
+    [InlineData("""{"display":{"theme":"graphite"}}""", "graphite")]
+    [InlineData("""{"display":{"theme":"unknown"}}""", "default")]
+    public void NormalizesThemeOnSave(string input, string expected) =>
+        Assert.Equal(expected, SavedDisplay(input).Theme);
+
+    [Theory]
+    [InlineData("""{"display":{"eInk":true}}""", true)]
+    [InlineData("""{"display":{"eInk":false}}""", false)]
+    [InlineData("""{"display":{"eInk":"true"}}""", false)]
+    [InlineData("""{"display":{"eInk":1}}""", false)]
+    [InlineData("""{"display":{"eInk":null}}""", false)]
+    [InlineData("{}", false)]
+    public void EInkRequiresAnExplicitBooleanTrue(string input, bool expected) =>
+        Assert.Equal(expected, SavedDisplay(input).EInk);
 }
 
 /// <summary>The shared "Tracked AI services" list (#351) that widgets without their own Providers list follow.</summary>

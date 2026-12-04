@@ -2,6 +2,144 @@
 
 ## Unreleased
 
+## 0.10.10 — 2026-12-03
+
+- **Clipboard history** widget (Computer, Windows): the last 10 texts copied on the computer, kept in memory only;
+  tap one to copy it again, and optionally paste it into the window in front. Nothing is recorded until the widget's
+  **Remember what is copied** option is turned on, copies Windows marks as private are skipped, and only a phone whose
+  own pages show the widget gets the list; see PRIVACY.md (#1171, #1179,
+  [ibrahimiskandar](https://github.com/ibrahimiskandar)).
+- OBS mixer widget: a **Fader layout** option, Horizontal (as before) or Vertical, with the audio mixers' upright
+  faders side by side (#1174, request by [Arianshabaani](https://github.com/Arianshabaani)).
+- Page dots and the Allow / Deny buttons can go down the left or right edge of the screen (Settings › General ›
+  **Page dots and the Allow / Deny buttons on a side of the screen**), for a phone on a stand whose bottom edge is hard
+  to reach. Off by default; a side wins over "at the top", which settings then grey out (#1116, #1182,
+  [Varucard](https://github.com/Varucard)).
+- GitHub widget: a **List the unread notifications** option (off by default) lists the newest unread notifications
+  under the bell, with what they are about, why they came (translated) and how long ago; a tap on a pull request opens
+  it on the phone. Their titles reach the phone only while a widget has the option on; without it the phone still gets
+  the count only. In a short widget the pull request lists keep their rows and the notifications are left out (#1173,
+  #1181, [ibrahimiskandar](https://github.com/ibrahimiskandar)).
+- The "Session finished" message can stay longer: **How long the finished message stays** in Settings › Display,
+  3 seconds (the default), 5, 10, 20 or 30, or **Until tapped**, which keeps it until a tap or the next message. Only
+  the finished message follows it; "needs input" and notifications keep their own timing (#1164, request by
+  [AustrussApps](https://github.com/AustrussApps)).
+- Live Codex quota works again with Codex CLI 0.150 and later, which refuse parameters on `account/rateLimits/read`:
+  the agent asks once more without them when the CLI answers "invalid request" or "invalid params" (#1154, #1155,
+  [vaibhavsant18](https://github.com/vaibhavsant18), report by [juanma-h](https://github.com/juanma-h)).
+- The tray icon and the macOS menu bar no longer say "waiting for phone" while the phone is connected over Wi-Fi only:
+  they count a phone streaming over Wi-Fi or Tailscale as connected, like the settings page, and the tray menu says
+  "Phone connected (Wi-Fi)" (#1161, report by [RickdoMasco](https://github.com/RickdoMasco)).
+- Swiping past the first or last page on an older Android WebView (Android 10 on MIUI 12, for one) no longer stops with
+  "Cannot read property 'then' of undefined" and leaves the panel blank: the wrap animation no longer needs
+  `Animation.finished`, which WebViews before Chrome 84 don't have (#1151, report by
+  [hehua908790540](https://github.com/hehua908790540)).
+- AI sessions widget: a **Layout** option, Grid (as before) or List, one session per row with room for the whole title
+  (#1147, request by [Mabuti](https://github.com/Mabuti)).
+- Notifications can chime: a **Sound when a notification arrives** option (off by default) next to the finish and
+  approval sounds, with the same chime and volume, plus `sound` in `POST /api/notify` and a **Sound** box on `notify`
+  rules for single notifications. Quiet on the night screen and while the panel is paused; notifications that arrive
+  together chime once (#1126, #1145, [Varucard](https://github.com/Varucard)).
+- AI sessions: a WorkBuddy chat's own step checklist on its row (Settings › General › WorkBuddy › step list: Off, the
+  default, Compact with a bar of each step's state, or Full with every step listed). Step names go to the phone only
+  with **Show step and file names** on; at most 50 steps are sent (#1140, #1144, [elong365](https://github.com/elong365)).
+- Discord voice channels: every server is read, 20 at a time, instead of only the first 60; a server's channel list
+  is read again when it is a minute old, and servers that keep failing take turns with the rest (#1162, #1168,
+  [HighWolf](https://github.com/HighWolf)).
+- Traditional Chinese: 58 strings fixed, with Simplified leftovers, wording and garbled sentences corrected (#1159,
+  #1170, [avery-404](https://github.com/avery-404)).
+- Vietnamese: translation errors corrected and the missing strings added (#1157, #1169,
+  [dung997tb](https://github.com/dung997tb)).
+
+## 0.10.9 — 2026-12-03
+
+- **GitHub stars** widget (AI & code): the star counts of up to 8 public repositories you list in its options, with
+  the change today and over the last 7 days. The agent asks `api.github.com` only while the widget is on an enabled
+  page, each repository every 20 minutes; after a network or server error it tries again after one minute, then
+  backs off (2, 4, 8, 16 minutes) to 20 minutes. It waits for GitHub's reset when the hourly limit runs out; a
+  private, mistyped or missing repository shows as not found. One count per day is kept on the computer for the
+  changes (#1133).
+- Simplified Chinese: standard hardware terms in the GPU cards and charts (功耗, 显存, 共享内存), the moon phases, and
+  the gaps in widget options, audio and OBS controls filled; the driver version and "then {title} at {time}" in Next
+  Up are now translated in every language (#1138, [DaliBerr](https://github.com/DaliBerr)).
+- Android **Wake the PC**: on phones that refuse to bind a socket to the Wi-Fi network (HyperOS, for one), the magic
+  packet now leaves from the phone's own address on that network instead of not at all, and a failed send is written to
+  the log (tag `PhoneBox`) instead of being silent (#1135, report and diagnosis by
+  [jrevenga](https://github.com/jrevenga)).
+- **Bambu Lab printer** widget (Web & data): each Bambu Lab printer on the local network with its state, progress,
+  time left, finish time, layer, file and temperatures, from Settings › General › Bambu Lab printers. Off by default
+  and read-only: the agent reads only the printer's report over its own MQTT over TLS and asks only while a widget
+  shows it. The first **Test** only reads the printer's certificate and shows it; the access code goes on the second
+  press, to that certificate only, and a changed certificate is an error, never pinned again silently. The phone never
+  gets an address, serial number or code (#1064, #1075, [onderlapcin](https://github.com/onderlapcin)).
+- **Klipper printer** widget (Web & data): printers that run Klipper with Moonraker, such as the Snapmaker U1 or a
+  Voron, with their state, progress, time left, finish time, layer, file, each tool head's filament and the
+  temperatures; a compact view at 3 × 2 and smaller. Off by default and read-only (no G-code), asked only while a
+  widget shows a printer, local addresses only (a name that resolves to a public address is refused before anything
+  is sent), and the optional Moonraker API key is write-only and never reaches the phone or the log (#1087, #1088,
+  [AhmetErciyas](https://github.com/AhmetErciyas)).
+- Settings › Updates: a **See changelog** button shows what is new between the installed version and the latest
+  release, newest first, read from GitHub only when the dialog opens and shown without any HTML from the notes (#1090,
+  #1092, [chareca](https://github.com/chareca)).
+- **Discord quick view** and **Discord ping ticker** widgets: the active chat's latest messages without opening the
+  Discord widget's chat tab, and a ticker of recent pings that can be cleared per widget; the ping text is off by
+  default (#1076, [akiistaken](https://github.com/akiistaken)).
+- **Rotate through the pages automatically** (Settings › Display › Page switching, off by default): the panel steps
+  through the chosen pages every few seconds (minimum 5), with no countdown, vibration or wake; a step that can't
+  happen now is skipped. Rules and webhooks still interrupt it, the burn-in dim still comes on, and with rules paused
+  the panel goes home as before (#971, #972, [Simaski17](https://github.com/Simaski17)).
+- **White** theme (Settings › Display): high-contrast text, controls and charts on white, with distinct status
+  colours, multi-series charts told apart by line style, and the wallpaper, artwork and accent kept; every template is
+  checked for contrast (#383, #1026). An optional **E-ink screen** setting, for any theme, turns off pulsing, motion and
+  text shadows, changes pages without animation, slows visual updates and skips the live audio levels (#383, #1027,
+  [e-dewailly](https://github.com/e-dewailly)).
+- **Swap** on Linux and macOS: used / total swap as a metric tile, a gauge, a chart series and a bar in Memory &
+  disks; a small swap is shown to the hundredth of a GB, and a computer without swap records no zeros (#1007,
+  [macaury](https://github.com/macaury)).
+- WorkBuddy in AI sessions (Settings › General › WorkBuddy, off by default): a chat's task progress (`3/7`) and the
+  last turn's change counts (`3 files · +127 −40`); step and file names only with a second switch (#852, #853,
+  [elong365](https://github.com/elong365)).
+- Slack widget: a refresh button asks Slack now; a tap joins a poll that is already running and never shortens a
+  rate-limit wait (#949, #955, [Captain-Sangam](https://github.com/Captain-Sangam)).
+- Now Playing: a quick swipe that starts on the position bar or the volume turns the page; a tap still seeks, and a
+  press held for about 300 ms arms the scrub or the volume drag (#881, #948,
+  [MarioSousa00](https://github.com/MarioSousa00)).
+- Now playing without a length (Firefox's own player on Linux): no "0:00 / 0:00", and on Linux a playing player that
+  reports a length comes first, while the shown player stays as long as it plays (#932, #937,
+  [mikicolmena](https://github.com/mikicolmena)).
+- Settings: the index's areas can be closed and stay closed; opening a setting in a closed area shows it for that
+  visit only, and an area name matches the filter only from the start of a word (#1058,
+  [OtosanX](https://github.com/OtosanX)).
+- Phone app updates: after a failed install the agent waits (1, 5, then 15 minutes) instead of installing again every
+  minute, also when the phone drops off adb in between, and logs each new try (#1065,
+  [rbferreira](https://github.com/rbferreira)).
+- macOS: the agent no longer dies with SIGHUP under launchd when stopping a program leaves a stopped child behind
+  (#1030, #1032, [GauravRatnawat](https://github.com/GauravRatnawat)).
+- Note widget: the editor opens at the top of the screen, and on a phone in landscape it is compact (three lines
+  beside the buttons), so the on-screen keyboard no longer covers it (#1110, report by
+  [Varucard](https://github.com/Varucard)).
+- Linux Now Playing: a live stream in Chromium (a YouTube live, for example) shows the live screen, with no times and
+  no seeking, instead of a timeline that jumped back every few seconds. Chromium reports such a stream's length as
+  "no end" (#1113, #1115, [claytonweme](https://github.com/claytonweme)).
+- Community add-ons: PhoneBox Reminders (Windows), reminders written in a note on the panel (#1114,
+  [Varucard](https://github.com/Varucard)).
+- Settings: keys and tokens (the Wi-Fi and webhook keys, Home Assistant, OBS, Discord, Spotify, Plex and Immich) are
+  left out of `GET /api/settings` for every caller but the settings page, as Steam's key already was. A save without a
+  key keeps the stored one, `""` clears it, and a key bound to an address is not sent to a new address by a client that
+  never had it. This keeps keys out of plain reads by add-ons and scripts; it is not a login (#1018, #1122,
+  [kumarankitmaurya](https://github.com/kumarankitmaurya)).
+- Android: the app's data, including the keys to your paired computers, is left out of Android backups and transfers to
+  a new phone, so a restored or new phone has to be paired again (#1125,
+  [kumarankitmaurya](https://github.com/kumarankitmaurya)).
+- Phone bridge: the Contacts permission is asked for only on Samsung phones, the only ones whose call notifications
+  need a name looked up (#1124, [kumarankitmaurya](https://github.com/kumarankitmaurya)).
+- Shortcut icons: an `.exe` or `.lnk` on a OneDrive-synced Desktop gets its icon; only App Execution Alias stubs are
+  refused (#962, [susantedit](https://github.com/susantedit)).
+- Media remote: a **Show media sources** option (off by default) puts a row of letter badges for the players the
+  Control Deck lists in the widget's header. A tap only chooses the player, through the same choice as the Media
+  sources widget, and playback stays as it was; the row hides for a pinned player or with fewer than two players. Only
+  Windows lists more than one player today (#1043, #1046, [Mtatle](https://github.com/Mtatle)).
+
 ## 0.10.8 — 2026-12-02
 
 - Docker widget: with both Docker and Podman installed, Podman's containers show again. The agent asked `docker`
