@@ -320,7 +320,9 @@ class AgentLink(private val context: Context) {
     private val deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".filter { it in ' '..'~' }.trim().take(40)
     private val webViewInfo = runCatching {
         WebViewCompat.getCurrentWebViewPackage(context)?.let { p ->
-            "${p.packageName}/${p.versionName ?: ""}".filter { it in ' '..'~' }.trim().take(80)
+            WebViewHeader.format(p.packageName, p.versionName) {
+                runCatching { android.webkit.WebSettings.getDefaultUserAgent(context) }.getOrNull()
+            }
         } ?: ""
     }.getOrDefault("")
     private val background = Executors.newSingleThreadExecutor()

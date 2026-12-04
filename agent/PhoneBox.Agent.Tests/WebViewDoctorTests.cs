@@ -110,4 +110,31 @@ public class WebViewDoctorTests
         Assert.Null(PhoneRegistry.Touch(id, "SM-G960F", "USB", "<script>/80.0"));
         Assert.Contains(PhoneRegistry.All(), p => p.Id == id && p.WebView is null);
     }
+
+    [Theory]
+    [InlineData("com.huawei.webview/14.0.2.322")]
+    [InlineData("com.huawei.webview/15.0.0.300")]
+    public void TreatsHuaweiAppVersionsAsNonBlocking(string webView)
+    {
+        Assert.Null(WebViewDoctor.Diagnose(webView, "HUAWEI MGA-LX3"));
+        Assert.Null(PhoneRegistry.Touch("hwapp01", "HUAWEI MGA-LX3", "USB", webView));
+    }
+
+    [Fact]
+    public void StaysQuietWhenHuaweiReportsModernChromiumEngine()
+    {
+        Assert.Null(WebViewDoctor.Diagnose("com.huawei.webview/99.0.4844.88", "HUAWEI MGA-LX3"));
+    }
+
+    [Fact]
+    public void WarnsWithHuaweiSpecificGuidanceWhenChromiumBelow80()
+    {
+        var msg = WebViewDoctor.Diagnose("com.huawei.webview/74.0.3729.185", "HUAWEI MGA-LX3");
+        Assert.NotNull(msg);
+        Assert.Contains("HUAWEI MGA-LX3 has an outdated Huawei WebView (Chromium 74, com.huawei.webview)", msg);
+        Assert.Contains("Chromium 80+", msg);
+        Assert.Contains("Settings › System & updates or Huawei AppGallery", msg);
+        Assert.DoesNotContain("Google Play", msg);
+        Assert.DoesNotContain("Developer options", msg);
+    }
 }

@@ -996,9 +996,13 @@ class MainActivity : Activity(), SensorEventListener {
             @Suppress("DEPRECATION")
             languages.put(configuration.locale.toLanguageTag())
         }
+        val osWebView = runCatching {
+            WebViewHeader.isOsLockedWebView(WebViewCompat.getCurrentWebViewPackage(this)?.packageName)
+        }.getOrDefault(false)
         // only the panel itself, never a frame: a widget's frame keeps the panel's origin with allow-same-origin if its
         // page navigates to the panel's own address, and the origin rule alone would give that frame the key too
-        return "if(window.top===window){window.__phoneboxKey='$bridgeKey';window.__phoneboxLanguages=$languages;}"
+        val osFlag = if (osWebView) "window.__phoneboxOsWebView=true;" else ""
+        return "if(window.top===window){window.__phoneboxKey='$bridgeKey';window.__phoneboxLanguages=$languages;$osFlag}"
     }
 
     private fun loadPanel() = web.loadUrl("$PANEL_ORIGIN/assets/www/index.html")

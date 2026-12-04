@@ -84,6 +84,23 @@ test('the iOS shell shows no Android WebView notice, even without container quer
   }
 });
 
+test('an OS-locked Android WebView shows no Google Play notice when container query units are unsupported', async ({ browser }) => {
+  const ctx = await browser.newContext();
+  try {
+    const huaweiPage = await ctx.newPage();
+    await huaweiPage.addInitScript(() => {
+      window.__phoneboxOsWebView = true;
+      const orig = window.CSS && window.CSS.supports ? window.CSS.supports.bind(window.CSS) : () => false;
+      window.CSS.supports = (prop, val) => (String(prop).includes('cqw') || String(val).includes('cqw')) ? false : orig(prop, val);
+    });
+    await huaweiPage.goto('/panel/');
+    await huaweiPage.waitForFunction(() => window.__pbUp);
+    await expect(huaweiPage.locator('#webviewWarn')).toBeHidden();
+  } finally {
+    await ctx.close();
+  }
+});
+
 test('panel says the WebView is too old to run it, and keeps the notice up', async ({ browser }) => {
   // the version is the one in use: a phone maker's own WebView reports its own, whatever Google Play installed
   const ctx = await browser.newContext({ userAgent: 'Mozilla/5.0 (Linux; Android 5.0; GEM-701L) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/37.0.0.0 Safari/537.36' });

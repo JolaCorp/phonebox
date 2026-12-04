@@ -47,11 +47,24 @@ public static class WebViewDoctor
     /// <summary>Returns a canonical <c>package/version</c> string, or null when malformed.</summary>
     public static string? Normalize(string? raw) => Parse(raw) is { } w ? $"{w.Package}/{w.Version}" : null;
 
+    /// <summary>True when the WebView is Huawei's OS-locked provider whose app version is not a Chromium milestone.</summary>
+    public static bool IsHuaweiWebView(string pkg) =>
+        pkg.Equals("com.huawei.webview", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>Actionable update message when the WebView is older than Chromium 105, or null otherwise.</summary>
     public static string? Diagnose(string? webView, string? model = null)
     {
         if (Parse(webView) is not { } w || w.Major >= MinMajor) return null;
         var who = string.IsNullOrWhiteSpace(model) ? "The phone" : model.Trim();
+        if (IsHuaweiWebView(w.Package))
+        {
+            // Huawei's WebView uses EMUI/HarmonyOS app versions (10.x–29.x, e.g. 14.0.2.322 = Chromium 99) and is
+            // OS-locked on EMUI devices where stock WebViewUpdater rejects Google Play WebView/Chrome signatures.
+            // Meanwhile style.css ships @supports not fallbacks for Chromium < 105, so only warn when a patched
+            // client reports an actual Chromium milestone below RunMajor (30..79).
+            if (w.Major < 30 || w.Major >= RunMajor) return null;
+            return $"{who} has an outdated Huawei WebView (Chromium {w.Major}, {w.Package}); the panel needs Chromium {RunMajor}+ to run at all. Update EMUI or Huawei WebView from Settings › System & updates or Huawei AppGallery.";
+        }
         var how = w.Package.StartsWith("com.android.chrome", StringComparison.OrdinalIgnoreCase)
             || w.Package.StartsWith("com.chrome.", StringComparison.OrdinalIgnoreCase)
             ? "Update Google Chrome from Google Play (it provides WebView on this device)."
