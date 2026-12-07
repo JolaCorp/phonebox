@@ -12,11 +12,25 @@ final class PanelProxyHandler: NSObject, WKScriptMessageHandlerWithReply {
 
     private let client: AgentClient
     private let bridgeKey: String
+    private let lock = NSLock()
+    private var tasks: [UUID: Task<Void, Never>] = [:]
+    private var cancelled = false
 
     init(client: AgentClient, bridgeKey: String) {
         self.client = client
         self.bridgeKey = bridgeKey
         super.init()
+    }
+
+    func cancelAll() {
+        lock.lock()
+        cancelled = true
+        let running = Array(tasks.values)
+        tasks.removeAll()
+        lock.unlock()
+        for task in running {
+            task.cancel()
+        }
     }
 
     func userContentController(
@@ -41,6 +55,10 @@ final class PanelProxyHandler: NSObject, WKScriptMessageHandlerWithReply {
         }
 
         let contentType = headers.first { $0.key.caseInsensitiveCompare("Content-Type") == .orderedSame }?.value as? String
+        let rawTimeout = headers.first { $0.key.caseInsensitiveCompare("X-PhoneBox-Timeout") == .orderedSame }?.value
+        let timeoutMs: Double? = (rawTimeout as? NSNumber)?.doubleValue ?? (rawTimeout as? String).flatMap(Double.init)
+        let timeoutSeconds: TimeInterval? = timeoutMs.map { $0 / 1000.0 }
+
         var payload: Data?
         if let encoded = body["body"] as? String, !encoded.isEmpty {
             guard let decoded = Data(base64Encoded: encoded), decoded.count <= 64 * 1024 else {
@@ -50,10 +68,28 @@ final class PanelProxyHandler: NSObject, WKScriptMessageHandlerWithReply {
             payload = decoded
         }
 
-        Task {
-            let reply = await client.request(method: method, pathAndQuery: target, body: payload, contentType: contentType)
+        let taskID = UUID()
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            replyHandler(Self.offline(), nil)
+            return
+        }
+        let task = Task { [weak self] in
+            defer { self?.removeTask(taskID) }
+            guard let self, !Task.isCancelled else {
+                DispatchQueue.main.async { replyHandler(Self.offline(), nil) }
+                return
+            }
+            let reply = await self.client.request(
+                method: method,
+                pathAndQuery: target,
+                body: payload,
+                contentType: contentType,
+                timeout: timeoutSeconds
+            )
             let result: [String: Any]
-            if let reply {
+            if let reply, !Task.isCancelled {
                 result = [
                     "status": reply.status,
                     "statusText": Self.statusText(for: reply.status),
@@ -61,15 +97,27 @@ final class PanelProxyHandler: NSObject, WKScriptMessageHandlerWithReply {
                     "body": reply.body.base64EncodedString(),
                 ]
             } else {
-                result = [
-                    "status": 503,
-                    "statusText": "Service Unavailable",
-                    "headers": ["Content-Type": "application/json"],
-                    "body": Data("{\"error\":\"offline\"}".utf8).base64EncodedString(),
-                ]
+                result = Self.offline()
             }
             DispatchQueue.main.async { replyHandler(result, nil) }
         }
+        tasks[taskID] = task
+        lock.unlock()
+    }
+
+    private func removeTask(_ id: UUID) {
+        lock.lock()
+        tasks.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    private static func offline() -> [String: Any] {
+        [
+            "status": 503,
+            "statusText": "Service Unavailable",
+            "headers": ["Content-Type": "application/json"],
+            "body": Data("{\"error\":\"offline\"}".utf8).base64EncodedString(),
+        ]
     }
 
     private static func refusal(_ reason: String) -> [String: Any] {

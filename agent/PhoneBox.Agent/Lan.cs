@@ -96,28 +96,57 @@ public static class Lan
         }
     }
 
-    /// <summary>Addresses the phone can try: private LAN IPv4 addresses first, then Tailscale (100.64.0.0/10).</summary>
+    /// <summary>Snapshot of an up, non-loopback network adapter used to rank LAN hosts before virtual tunnels.</summary>
+    internal readonly record struct AdapterAddressInfo(string Name, string Description, NetworkInterfaceType Type,
+        bool HasIpv4Gateway, IReadOnlyList<IPAddress> UnicastAddresses);
+
+    /// <summary>
+    /// True for a physical/routed LAN adapter rather than a tunnel interface such as WireGuard (<c>utun0</c>, <c>wg0</c>).
+    /// </summary>
+    internal static bool IsPrimaryLanAdapter(string name, NetworkInterfaceType type, bool hasIpv4Gateway) =>
+        hasIpv4Gateway
+        && type != NetworkInterfaceType.Tunnel
+        && !name.StartsWith("utun", StringComparison.OrdinalIgnoreCase)
+        && !name.StartsWith("tun", StringComparison.OrdinalIgnoreCase)
+        && !name.StartsWith("wg", StringComparison.OrdinalIgnoreCase)
+        && !name.StartsWith("tap", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Addresses the phone can try: primary LAN IPv4 addresses first, then secondary/tunnel RFC1918, then Tailscale (100.64.0.0/10).</summary>
     public static IReadOnlyList<string> Addresses()
     {
-        var lan = new List<string>();
-        var tailscale = new List<string>();
+        var interfaces = new List<AdapterAddressInfo>();
         foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
         {
             if (ni.OperationalStatus != OperationalStatus.Up || ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
-            var desc = ni.Description + " " + ni.Name;
-            var isTailscale = desc.Contains("Tailscale", StringComparison.OrdinalIgnoreCase);
             var props = ni.GetIPProperties();
             var hasGateway = props.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork);
-            if (!isTailscale && ShouldSkipAdapter(desc, hasGateway)) continue;
-            foreach (var ua in props.UnicastAddresses)
+            interfaces.Add(new AdapterAddressInfo(ni.Name, ni.Description, ni.NetworkInterfaceType, hasGateway,
+                props.UnicastAddresses.Select(ua => ua.Address).ToArray()));
+        }
+        return Addresses(interfaces);
+    }
+
+    internal static IReadOnlyList<string> Addresses(IEnumerable<AdapterAddressInfo> interfaces)
+    {
+        var primaryLan = new List<string>();
+        var secondaryLan = new List<string>();
+        var tailscale = new List<string>();
+        foreach (var ni in interfaces)
+        {
+            var desc = ni.Description + " " + ni.Name;
+            var isTailscale = desc.Contains("Tailscale", StringComparison.OrdinalIgnoreCase);
+            if (!isTailscale && ShouldSkipAdapter(desc, ni.HasIpv4Gateway)) continue;
+            var primary = IsPrimaryLanAdapter(ni.Name, ni.Type, ni.HasIpv4Gateway);
+            foreach (var ip in ni.UnicastAddresses)
             {
-                if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
-                var b = ua.Address.GetAddressBytes();
-                if (b[0] == 100 && b[1] is >= 64 and <= 127) tailscale.Add(ua.Address.ToString());
-                else if (b[0] == 10 || (b[0] == 172 && b[1] is >= 16 and <= 31) || (b[0] == 192 && b[1] == 168)) lan.Add(ua.Address.ToString());
+                if (ip.AddressFamily != AddressFamily.InterNetwork) continue;
+                var b = ip.GetAddressBytes();
+                if (b[0] == 100 && b[1] is >= 64 and <= 127) tailscale.Add(ip.ToString());
+                else if (b[0] == 10 || (b[0] == 172 && b[1] is >= 16 and <= 31) || (b[0] == 192 && b[1] == 168))
+                    (primary ? primaryLan : secondaryLan).Add(ip.ToString());
             }
         }
-        return lan.Concat(tailscale).Distinct().ToList();
+        return primaryLan.Concat(secondaryLan).Concat(tailscale).Distinct().ToList();
     }
 
     /// <summary>

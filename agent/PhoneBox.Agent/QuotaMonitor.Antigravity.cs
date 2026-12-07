@@ -203,12 +203,17 @@ public sealed partial class QuotaMonitor
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)).FirstOrDefault(File.Exists);
 
     /// <summary>
-    /// Where the installers put agy when its folder is not on PATH: the current installer and the CLI's in-place
-    /// self-update use ~/.gemini/bin (#462), older Windows installers %LOCALAPPDATA%\agy\bin.
+    /// Where the installers put agy when its folder is not on PATH: the legacy installer and the CLI's in-place
+    /// self-update use ~/.gemini/bin (#462), the current Unix installer uses ~/.local/bin, and older Windows installers
+    /// use %LOCALAPPDATA%\agy\bin.
     /// </summary>
     internal static IEnumerable<string> AntigravityCliCandidates(bool windows, string home, string localAppData)
     {
-        if (home.Length > 0) yield return Path.Combine(home, ".gemini", "bin", windows ? "agy.exe" : "agy");
+        if (home.Length > 0)
+        {
+            yield return Path.Combine(home, ".gemini", "bin", windows ? "agy.exe" : "agy");
+            if (!windows) yield return Path.Combine(home, ".local", "bin", "agy");
+        }
         if (windows && localAppData.Length > 0) yield return Path.Combine(localAppData, "agy", "bin", "agy.exe");
     }
 
@@ -233,13 +238,15 @@ public sealed partial class QuotaMonitor
 
     /// <summary>
     /// Whether agy is known to have a sign-in in the system keyring, checked by its presence only, never its secret:
+    /// on macOS, whether Keychain holds <c>service="gemini", account="antigravity"</c> (metadata-only, no <c>-w</c>);
     /// on Windows, whether Credential Manager holds <see cref="AntigravityCredentialTarget"/> (the secret is freed
     /// unread); on Linux, whether the Secret Service holds an unlocked item for it (#1049). Null when that can't be told
-    /// (macOS, no such entry, a locked keyring, no <c>gdbus</c>: agy may keep a sign-in in its own files instead), and the
+    /// (no such entry, a locked keyring, no <c>gdbus</c>: agy may keep a sign-in in its own files instead), and the
     /// CLI is then run the cautious way.
     /// </summary>
     private static async Task<bool?> AntigravitySignedInHereAsync(CancellationToken ct)
     {
+        if (OperatingSystem.IsMacOS()) return await AntigravityMacKeychainSignInAsync(ct);
         if (OperatingSystem.IsLinux()) return await AntigravitySecretServiceSignInAsync(ct);
         if (!OperatingSystem.IsWindows()) return null;
         try
@@ -249,6 +256,25 @@ public sealed partial class QuotaMonitor
             return true;
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { return null; }
+    }
+
+    /// <summary>
+    /// Checks macOS Keychain presence for <c>gemini</c>/<c>antigravity</c> without <c>-w</c> so no secret is read.
+    /// </summary>
+    internal static async Task<bool?> AntigravityMacKeychainSignInAsync(CancellationToken ct,
+        Func<ProcessStartInfo, TimeSpan, CancellationToken, Task<ToolProcess.Result>>? run = null)
+    {
+        var start = new ProcessStartInfo("/usr/bin/security");
+        foreach (var arg in new[] { "find-generic-password", "-s", "gemini", "-a", "antigravity" })
+            start.ArgumentList.Add(arg);
+        try
+        {
+            var result = run is null
+                ? await ToolProcess.RunAsync(start, TimeSpan.FromSeconds(3), ct, stdin: "")
+                : await run(start, TimeSpan.FromSeconds(3), ct);
+            return result.ExitCode == 0 ? true : null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested) { return null; }
     }
 
     /// <summary>

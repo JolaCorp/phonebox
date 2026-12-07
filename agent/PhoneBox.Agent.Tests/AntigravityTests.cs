@@ -33,7 +33,8 @@ public sealed class AntigravityTests
         Assert.Equal(
             [Path.Combine("C:/Users/u", ".gemini", "bin", "agy.exe"), Path.Combine("C:/Users/u/AppData/Local", "agy", "bin", "agy.exe")],
             QuotaMonitor.AntigravityCliCandidates(true, "C:/Users/u", "C:/Users/u/AppData/Local"));
-        Assert.Equal([Path.Combine("/home/u", ".gemini", "bin", "agy")],
+        Assert.Equal(
+            [Path.Combine("/home/u", ".gemini", "bin", "agy"), Path.Combine("/home/u", ".local", "bin", "agy")],
             QuotaMonitor.AntigravityCliCandidates(false, "/home/u", ""));
         Assert.Empty(QuotaMonitor.AntigravityCliCandidates(false, "", ""));
     }
@@ -753,6 +754,33 @@ public sealed class AntigravityTests
     [InlineData("Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown", null)]
     public void OnlyAnUnlockedSecretServiceItemCountsAsASignIn(string output, bool? signedIn) =>
         Assert.Equal(signedIn, QuotaMonitor.UnlockedSecretServiceItem(output));
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(44, null)]
+    public async Task MacKeychainPresenceCheckUsesMetadataOnlyAndNeverReadsSecret(int exitCode, bool? expected)
+    {
+        ProcessStartInfo? captured = null;
+        var result = await QuotaMonitor.AntigravityMacKeychainSignInAsync(CancellationToken.None, (start, timeout, _) =>
+        {
+            captured = start;
+            Assert.InRange(timeout.TotalSeconds, 1, 5);
+            return Task.FromResult(new ToolProcess.Result(exitCode, "", ""));
+        });
+        Assert.Equal(expected, result);
+        Assert.NotNull(captured);
+        Assert.Equal("/usr/bin/security", captured!.FileName);
+        Assert.Equal(["find-generic-password", "-s", "gemini", "-a", "antigravity"], captured.ArgumentList);
+        Assert.DoesNotContain("-w", captured.ArgumentList);
+    }
+
+    [Fact]
+    public async Task MacKeychainPresenceCheckReturnsNullOnProcessFailure()
+    {
+        var result = await QuotaMonitor.AntigravityMacKeychainSignInAsync(CancellationToken.None,
+            (_, _, _) => throw new TimeoutException("security timed out"));
+        Assert.Null(result);
+    }
 
     [Fact]
     public void TheSecretServiceQueryMatchesTheWindowsTarget()

@@ -124,6 +124,8 @@ struct PanelView: UIViewRepresentable {
             if let resumeObserver { NotificationCenter.default.removeObserver(resumeObserver) }
             resumeObserver = nil
             usb.stop()
+            proxyHandler.cancelAll()
+            schemeHandler.cancelAll()
             client.invalidate()
             webView?.stopLoading()
             webView?.configuration.userContentController.removeScriptMessageHandler(forName: PanelProxyHandler.messageName)

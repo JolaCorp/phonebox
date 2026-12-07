@@ -34,9 +34,18 @@ final class AgentClient {
     private var probing = false
     private var checkingPreferred = false
     private var invalidated = false
+    private var lastWorkingHost: String?
+    private var probeTask: Task<Void, Never>?
+    private var preferredTask: Task<Void, Never>?
     /// Counts answers from the computer on screen. A probe started before one of them is stale: the computer is back,
     /// so whatever the probe finds must not take its place.
     private var activeAnswers = 0
+
+    private var isInvalidated: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return invalidated
+    }
 
     init(
         computer: PairedComputer,
@@ -56,34 +65,65 @@ final class AgentClient {
 
     /// Forwards one request. Returns nil when no address answered (the caller turns that into the panel's
     /// usual 503 "offline"). Only GET and POST are accepted.
-    func request(method: String, pathAndQuery: String, body: Data? = nil, contentType: String? = nil) async -> AgentReply? {
+    func request(
+        method: String,
+        pathAndQuery: String,
+        body: Data? = nil,
+        contentType: String? = nil,
+        timeout: TimeInterval? = nil
+    ) async -> AgentReply? {
         // A request this client never sends is a mistake in the caller, not a computer that doesn't answer: it must
         // not count towards a switch.
         let upper = method.uppercased()
         guard upper == "GET" || upper == "POST", pathAndQuery.hasPrefix("/") else { return nil }
-        let reply = await send(method: upper, pathAndQuery: pathAndQuery, body: body, contentType: contentType)
+        guard !isInvalidated, !Task.isCancelled else { return nil }
+        let reply = await send(method: upper, pathAndQuery: pathAndQuery, body: body, contentType: contentType, timeout: timeout)
+        guard !isInvalidated, !Task.isCancelled else { return reply }
         if reply == nil { activeFailed() } else { activeAnswered() }
         return reply
     }
 
     /// `method` is GET or POST and `pathAndQuery` starts with "/" (checked by `request`).
-    private func send(method upper: String, pathAndQuery: String, body: Data?, contentType: String?) async -> AgentReply? {
+    private func send(
+        method upper: String,
+        pathAndQuery: String,
+        body: Data?,
+        contentType: String?,
+        timeout: TimeInterval?
+    ) async -> AgentReply? {
+        guard !isInvalidated, !Task.isCancelled else { return nil }
 
-        // The cable first, then the addresses from the pairing link. The relay at 127.0.0.1:8767 only
-        // listens while an authenticated USB pipe exists; otherwise the connection is refused at once and
-        // the Wi-Fi address is tried with no noticeable delay.
+        let (endpoints, knownWorkingHost) = orderedEndpoints()
+        let baseGetTimeout: TimeInterval = timeout.map { min(8.0, max(1.5, $0)) } ?? 8.0
+        let multipleNonUSBHosts = computer.hosts.count > 1
+
+        // The cable first, then the last host that answered, then any remaining addresses from the pairing link.
+        // The relay at 127.0.0.1:8767 only listens while an authenticated USB pipe exists; otherwise the connection is
+        // refused at once and the Wi-Fi address is tried with no noticeable delay.
         for endpoint in endpoints {
+            guard !isInvalidated, !Task.isCancelled else { return nil }
             guard let url = URL(string: "https://\(endpoint.host):\(endpoint.port)\(pathAndQuery)") else { continue }
             var request = URLRequest(url: url)
             request.httpMethod = upper
             // A POST can start a macro or toggle a switch: it gets the agent's long timeout, like on Android.
-            request.timeoutInterval = upper == "POST" ? 30 : 8
+            // For GETs across multiple non-USB hosts, cap probing of non-preferred hosts to 2.0 s so a stalled
+            // WireGuard/secondary interface fails over to LAN before the panel's 2.5 s request deadline.
+            if upper == "POST" {
+                request.timeoutInterval = 30
+            } else if multipleNonUSBHosts, !endpoint.isUSB, endpoint.host != knownWorkingHost {
+                request.timeoutInterval = min(baseGetTimeout, 2.0)
+            } else {
+                request.timeoutInterval = baseGetTimeout
+            }
             identify(&request, token: computer.token)
             if let contentType { request.setValue(contentType, forHTTPHeaderField: "Content-Type") }
             if let body { request.httpBody = body }
 
             do {
                 let (response, data) = try await pinned.data(for: request)
+                if !endpoint.isUSB {
+                    recordWorkingHost(endpoint.host)
+                }
                 let status = response.statusCode
                 if !(100...599).contains(status) || (300..<400).contains(status) {
                     return AgentReply(
@@ -98,6 +138,9 @@ final class AgentClient {
                     body: data
                 )
             } catch {
+                if error is CancellationError || isInvalidated || Task.isCancelled {
+                    return nil
+                }
                 // A POST may already have run on the computer even though the answer never arrived: never send
                 // the same command to another address. Only a connection that was never made is retried.
                 if upper == "POST" {
@@ -112,10 +155,28 @@ final class AgentClient {
         return nil
     }
 
-    /// The USB relay's loopback address, then the paired computer's Wi-Fi/Tailscale addresses.
-    private var endpoints: [(host: String, port: Int)] {
-        [(host: "127.0.0.1", port: Int(USBLink.proxyPort))]
-            + computer.hosts.map { (host: $0, port: computer.port) }
+    private func recordWorkingHost(_ host: String) {
+        lock.lock()
+        lastWorkingHost = host
+        lock.unlock()
+    }
+
+    /// The USB relay's loopback address, then the last working Wi-Fi/Tailscale host (if any), then remaining hosts.
+    private func orderedEndpoints() -> (endpoints: [(host: String, port: Int, isUSB: Bool)], lastWorkingHost: String?) {
+        lock.lock()
+        let preferredHost = lastWorkingHost
+        lock.unlock()
+
+        var list: [(host: String, port: Int, isUSB: Bool)] = [
+            (host: "127.0.0.1", port: Int(USBLink.proxyPort), isUSB: true)
+        ]
+        if let preferredHost, computer.hosts.contains(preferredHost) {
+            list.append((host: preferredHost, port: computer.port, isUSB: false))
+        }
+        for host in computer.hosts where host != preferredHost {
+            list.append((host: host, port: computer.port, isUSB: false))
+        }
+        return (list, preferredHost)
     }
 
     private func identify(_ request: inout URLRequest, token: String) {
@@ -138,10 +199,22 @@ final class AgentClient {
         lock.unlock()
         guard check, let pick else { return }
 
-        Task.detached(priority: .utility) { [self] in
+        let task = Task.detached(priority: .utility) { [self] in
             let back = await answers(pick)
             if finishPreferredCheck(), back { await onSwitch(computer.id, pick) }
         }
+        storeBackgroundTask(task, into: \.preferredTask)
+    }
+
+    private func storeBackgroundTask(
+        _ task: Task<Void, Never>,
+        into keyPath: ReferenceWritableKeyPath<AgentClient, Task<Void, Never>?>
+    ) {
+        lock.lock()
+        let cancelNow = invalidated
+        if !cancelNow { self[keyPath: keyPath] = task }
+        lock.unlock()
+        if cancelNow { task.cancel() }
     }
 
     /// Ends a check of the user's pick; false when this client was invalidated meanwhile.
@@ -149,6 +222,7 @@ final class AgentClient {
         lock.lock()
         defer { lock.unlock() }
         checkingPreferred = false
+        preferredTask = nil
         return !invalidated
     }
 
@@ -159,7 +233,7 @@ final class AgentClient {
         let startedAt = activeAnswers
         lock.unlock()
 
-        Task.detached(priority: .utility) { [self] in
+        let task = Task.detached(priority: .utility) { [self] in
             let found = await withTaskGroup(of: PairedComputer?.self) { group -> PairedComputer? in
                 for candidate in others {
                     group.addTask { await self.answers(candidate) ? candidate : nil }
@@ -173,6 +247,7 @@ final class AgentClient {
             // overruled, and neither may a computer on screen that answered again while the probe ran.
             if finishProbe(found: found != nil, startedAt: startedAt), let found { await onSwitch(computer.id, found) }
         }
+        storeBackgroundTask(task, into: \.probeTask)
     }
 
     /// Ends a probe; false when its result must be dropped: this client was invalidated, or the computer on screen
@@ -181,6 +256,7 @@ final class AgentClient {
         lock.lock()
         defer { lock.unlock() }
         probing = false
+        probeTask = nil
         failover.probeFinished(found: found, at: Date())
         return !invalidated && activeAnswers == startedAt
     }
@@ -211,7 +287,13 @@ final class AgentClient {
     func invalidate() {
         lock.lock()
         invalidated = true
+        let activeProbe = probeTask
+        let activePreferred = preferredTask
+        probeTask = nil
+        preferredTask = nil
         lock.unlock()
+        activeProbe?.cancel()
+        activePreferred?.cancel()
         pinned.invalidate()
     }
 }

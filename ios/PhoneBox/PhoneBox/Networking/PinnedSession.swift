@@ -8,7 +8,7 @@ import CryptoKit
 /// CA checks can never pass. Identity is the certificate from the pairing link: if the leaf certificate's
 /// SHA-256 does not match the pin, the connection is cancelled. There is no fallback to the system trust store
 /// and no host-name override that would accept another certificate.
-final class PinnedTrustDelegate: NSObject, URLSessionDelegate {
+final class PinnedTrustDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
     private let pin: String
     private let lock = NSLock()
     private var mismatched = false
@@ -63,9 +63,45 @@ final class PinnedTrustDelegate: NSObject, URLSessionDelegate {
 
 /// A URLSession that trusts exactly one certificate. Sessions are kept alive for connection reuse and
 /// invalidated by the owner when the paired computer goes away.
-final class PinnedSession {
+final class PinnedSession: @unchecked Sendable {
     private let delegate: PinnedTrustDelegate
     private let session: URLSession
+    private let lock = NSLock()
+    private var invalidated = false
+    private var activeTasks = Set<URLSessionDataTask>()
+
+    private final class TaskBox: @unchecked Sendable {
+        var task: URLSessionDataTask?
+    }
+
+    private final class CancellationHandle: @unchecked Sendable {
+        private let lock = NSLock()
+        private var task: URLSessionDataTask?
+        private var cancelled = false
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func attach(_ task: URLSessionDataTask) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if cancelled { return false }
+            self.task = task
+            return true
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let task = self.task
+            self.task = nil
+            lock.unlock()
+            task?.cancel()
+        }
+    }
 
     init(pin: String, timeout: TimeInterval) {
         let delegate = PinnedTrustDelegate(pin: pin)
@@ -84,12 +120,57 @@ final class PinnedSession {
     func resetMismatch() { delegate.resetMismatch() }
 
     func data(for request: URLRequest) async throws -> (HTTPURLResponse, Data) {
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-        return (http, data)
+        let handle = CancellationHandle()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                if invalidated || Task.isCancelled || handle.isCancelled {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                let box = TaskBox()
+                let task = session.dataTask(with: request) { [weak self, box] data, response, error in
+                    if let self, let task = box.task {
+                        self.lock.lock()
+                        self.activeTasks.remove(task)
+                        self.lock.unlock()
+                    }
+                    box.task = nil
+                    if let error {
+                        continuation.resume(throwing: error)
+                        return
+                    }
+                    guard let http = response as? HTTPURLResponse else {
+                        continuation.resume(throwing: URLError(.badServerResponse))
+                        return
+                    }
+                    continuation.resume(returning: (http, data ?? Data()))
+                }
+                box.task = task
+                activeTasks.insert(task)
+                lock.unlock()
+
+                let attached = handle.attach(task)
+                task.resume()
+                if !attached {
+                    task.cancel()
+                }
+            }
+        } onCancel: {
+            handle.cancel()
+        }
     }
 
     func invalidate() {
+        lock.lock()
+        invalidated = true
+        let tasks = activeTasks
+        activeTasks.removeAll()
+        lock.unlock()
+        for task in tasks {
+            task.cancel()
+        }
         session.invalidateAndCancel()
     }
 }

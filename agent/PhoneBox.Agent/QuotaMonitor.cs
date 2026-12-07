@@ -479,11 +479,12 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
         {
             // Capture before the poll so a /api/refresh during CodexBar/Claude work still ends the wait below.
             var wake = Wake.Pending;
-            // /api/refresh (Wake.Now) must re-poll CodexBar and Antigravity; otherwise a fresh sign-in waits for retry.
+            // /api/refresh (Wake.Now) must re-poll CodexBar, Claude credentials and Antigravity; otherwise a fresh sign-in waits for retry.
             if (Wake.Count != wakes)
             {
                 wakes = Wake.Count;
                 _nextCodexBar = 0;
+                _claudeCredsReadAt = 0;
                 OnAntigravityManualRefresh(Environment.TickCount64);
             }
             if (Environment.TickCount64 >= _nextCodexBar)

@@ -16,11 +16,25 @@ final class PanelSchemeHandler: NSObject, WKURLSchemeHandler {
     private let assetRoot: URL?
     // WebKit calls the scheme handler on the main thread. Asynchronous replies return there too.
     private var activeTasks = Set<ObjectIdentifier>()
+    private let lock = NSLock()
+    private var proxyTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private var stopped = false
 
     init(client: AgentClient) {
         self.client = client
         self.assetRoot = Bundle.main.resourceURL?.appendingPathComponent("www", isDirectory: true)
         super.init()
+    }
+
+    func cancelAll() {
+        lock.lock()
+        stopped = true
+        let running = Array(proxyTasks.values)
+        proxyTasks.removeAll()
+        lock.unlock()
+        for task in running {
+            task.cancel()
+        }
     }
 
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
@@ -38,7 +52,12 @@ final class PanelSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 
     func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {
-        activeTasks.remove(ObjectIdentifier(task))
+        let id = ObjectIdentifier(task)
+        activeTasks.remove(id)
+        lock.lock()
+        let work = proxyTasks.removeValue(forKey: id)
+        lock.unlock()
+        work?.cancel()
     }
 
     private func serveAsset(_ task: WKURLSchemeTask, url: URL) {
@@ -75,8 +94,18 @@ final class PanelSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
 
-        Task {
-            let reply = await client.request(method: "GET", pathAndQuery: target)
+        let taskID = ObjectIdentifier(task)
+        lock.lock()
+        if stopped {
+            lock.unlock()
+            respond(task, status: 503, contentType: "application/json", data: Data("{\"error\":\"offline\"}".utf8))
+            return
+        }
+        let work = Task { [weak self] in
+            defer { self?.removeProxyTask(taskID) }
+            guard let self, !Task.isCancelled else { return }
+            let reply = await self.client.request(method: "GET", pathAndQuery: target)
+            guard !Task.isCancelled else { return }
             let resolved: (status: Int, contentType: String, body: Data)
             if let reply {
                 if (300..<400).contains(reply.status) || !(100...599).contains(reply.status) {
@@ -91,6 +120,14 @@ final class PanelSchemeHandler: NSObject, WKURLSchemeHandler {
                 self.respond(task, status: resolved.status, contentType: resolved.contentType, data: resolved.body)
             }
         }
+        proxyTasks[taskID] = work
+        lock.unlock()
+    }
+
+    private func removeProxyTask(_ id: ObjectIdentifier) {
+        lock.lock()
+        proxyTasks.removeValue(forKey: id)
+        lock.unlock()
     }
 
     private func respond(_ task: WKURLSchemeTask, status: Int, contentType: String, data: Data) {

@@ -31,12 +31,11 @@ struct UnpairedView: View {
                 welcome
             }
         }
-        // A pairing link opened from outside the app (phonebox://pair?…) lands on the same check-code
-        // confirmation as a scanned or pasted one; nothing is paired until the user confirms it there.
-        .onOpenURL { url in
-            showScanner = false
-            showPaste = false
-            accept(url.absoluteString)
+        .onReceive(pairing.$incomingPairLink) { link in
+            if link != nil {
+                showScanner = false
+                showPaste = false
+            }
         }
     }
 
