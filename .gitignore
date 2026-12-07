@@ -70,3 +70,7 @@ tools/ui-tests/test-results/
 node_modules/
 out/
 logs/
+
+# Python bytecode
+__pycache__/
+*.pyc

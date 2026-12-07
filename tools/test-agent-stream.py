@@ -122,7 +122,7 @@ class ConnectivityManager {
     "WebkitStubs.kt": """package androidx.webkit
 object WebViewCompat { @JvmStatic fun getCurrentWebViewPackage(ctx: android.content.Context): android.content.pm.PackageInfo? = null }
 """,
-    "WebSettingsStub.kt": """package android.webkit
+    "AndroidWebkitStubs.kt": """package android.webkit
 object WebSettings { @JvmStatic fun getDefaultUserAgent(ctx: android.content.Context): String = "" }
 """,
     "RStubs.kt": """package net.oxog.phonebox.deskpanel

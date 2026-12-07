@@ -111,30 +111,44 @@ public class WebViewDoctorTests
         Assert.Contains(PhoneRegistry.All(), p => p.Id == id && p.WebView is null);
     }
 
+    // #1255: a vendor WebView numbers its package its own way (Huawei's 15.0.4.326 runs a modern Chromium)
     [Theory]
-    [InlineData("com.huawei.webview/14.0.2.322")]
-    [InlineData("com.huawei.webview/15.0.0.300")]
-    public void TreatsHuaweiAppVersionsAsNonBlocking(string webView)
-    {
-        Assert.Null(WebViewDoctor.Diagnose(webView, "HUAWEI MGA-LX3"));
-        Assert.Null(PhoneRegistry.Touch("hwapp01", "HUAWEI MGA-LX3", "USB", webView));
-    }
+    [InlineData("com.huawei.webview/15.0.4.326")]
+    [InlineData("com.miui.webview/12.5.1")]
+    public void AVendorVersionIsNotReadAsTheChromiumMilestone(string webView) =>
+        Assert.Null(WebViewDoctor.Diagnose(webView, "HUAWEI BLA-AL00"));
 
     [Fact]
-    public void StaysQuietWhenHuaweiReportsModernChromiumEngine()
+    public void TheEngineFromTheUserAgentDecides()
     {
-        Assert.Null(WebViewDoctor.Diagnose("com.huawei.webview/99.0.4844.88", "HUAWEI MGA-LX3"));
-    }
-
-    [Fact]
-    public void WarnsWithHuaweiSpecificGuidanceWhenChromiumBelow80()
-    {
-        var msg = WebViewDoctor.Diagnose("com.huawei.webview/74.0.3729.185", "HUAWEI MGA-LX3");
+        Assert.Null(WebViewDoctor.Diagnose("com.huawei.webview/15.0.4.326", "HUAWEI BLA-AL00", engine: 114));
+        var msg = WebViewDoctor.Diagnose("com.huawei.webview/15.0.4.326", "HUAWEI BLA-AL00", engine: 99);
         Assert.NotNull(msg);
-        Assert.Contains("HUAWEI MGA-LX3 has an outdated Huawei WebView (Chromium 74, com.huawei.webview)", msg);
-        Assert.Contains("Chromium 80+", msg);
-        Assert.Contains("Settings › System & updates or Huawei AppGallery", msg);
-        Assert.DoesNotContain("Google Play", msg);
-        Assert.DoesNotContain("Developer options", msg);
+        Assert.Contains("outdated WebView (99, com.huawei.webview)", msg);
+        Assert.Contains("widget scaling needs Chromium 105+", msg);
+        // the engine wins over a Chromium-numbered package too
+        Assert.Null(WebViewDoctor.Diagnose("com.google.android.webview/83.0.4103.106", "Pixel 3a", engine: 120));
+    }
+
+    [Theory]
+    [InlineData("114.0.5735.196", 114)]
+    [InlineData("83", 83)]
+    [InlineData(" 120.0.0.0 ", 120)]
+    [InlineData(null, null)]
+    [InlineData("", null)]
+    [InlineData("abc", null)]
+    [InlineData("0.1", null)]
+    [InlineData("1000.0", null)]
+    [InlineData("114.0\r\nX: 1", null)]
+    [InlineData("114.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0", null)]
+    public void EngineHeaderIsParsedStrictly(string? raw, int? major) => Assert.Equal(major, WebViewDoctor.EngineMajor(raw));
+
+    [Fact]
+    public void RegistryKeepsTheEngineAndDiagnosesWithIt()
+    {
+        const string id = "wvtest02";
+        Assert.Null(PhoneRegistry.Touch(id, "HUAWEI BLA-AL00", "USB", "com.huawei.webview/15.0.4.326", "114.0.5735.196"));
+        Assert.Contains(PhoneRegistry.All(), p => p.Id == id && p.Engine == 114);
+        Assert.NotNull(PhoneRegistry.Touch(id, "HUAWEI BLA-AL00", "USB", "com.huawei.webview/15.0.4.326", "83.0.4103.106"));
     }
 }
