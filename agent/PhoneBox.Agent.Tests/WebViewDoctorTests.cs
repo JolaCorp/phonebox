@@ -122,9 +122,18 @@ public class WebViewDoctorTests
     public void TheEngineFromTheUserAgentDecides()
     {
         Assert.Null(WebViewDoctor.Diagnose("com.huawei.webview/15.0.4.326", "HUAWEI BLA-AL00", engine: 114));
-        var msg = WebViewDoctor.Diagnose("com.huawei.webview/15.0.4.326", "HUAWEI BLA-AL00", engine: 99);
+        Assert.Null(WebViewDoctor.Diagnose("com.huawei.webview/14.0.2.322", "HUAWEI MGA-LX3", engine: 99));
+
+        var hwOld = WebViewDoctor.Diagnose("com.huawei.webview/14.0.2.322", "HUAWEI MGA-LX3", engine: 79);
+        Assert.NotNull(hwOld);
+        Assert.Contains("outdated Huawei WebView (79, com.huawei.webview)", hwOld);
+        Assert.Contains("the panel needs Chromium 80+ to run at all", hwOld);
+        Assert.Contains("Huawei AppGallery", hwOld);
+        Assert.DoesNotContain("Google Play", hwOld);
+
+        var msg = WebViewDoctor.Diagnose("com.miui.webview/12.5.1", "Xiaomi Mi 11", engine: 99);
         Assert.NotNull(msg);
-        Assert.Contains("outdated WebView (99, com.huawei.webview)", msg);
+        Assert.Contains("outdated WebView (99, com.miui.webview)", msg);
         Assert.Contains("widget scaling needs Chromium 105+", msg);
         // the engine wins over a Chromium-numbered package too
         Assert.Null(WebViewDoctor.Diagnose("com.google.android.webview/83.0.4103.106", "Pixel 3a", engine: 120));
@@ -147,8 +156,13 @@ public class WebViewDoctorTests
     public void RegistryKeepsTheEngineAndDiagnosesWithIt()
     {
         const string id = "wvtest02";
-        Assert.Null(PhoneRegistry.Touch(id, "HUAWEI BLA-AL00", "USB", "com.huawei.webview/15.0.4.326", "114.0.5735.196"));
+        Assert.Null(PhoneRegistry.Touch(id, "Xiaomi Mi 11", "USB", "com.miui.webview/12.5.1", "114.0.5735.196"));
         Assert.Contains(PhoneRegistry.All(), p => p.Id == id && p.Engine == 114);
-        Assert.NotNull(PhoneRegistry.Touch(id, "HUAWEI BLA-AL00", "USB", "com.huawei.webview/15.0.4.326", "83.0.4103.106"));
+        Assert.NotNull(PhoneRegistry.Touch(id, "Xiaomi Mi 11", "USB", "com.miui.webview/12.5.1", "83.0.4103.106"));
+
+        const string huaweiId = "wvtest03";
+        Assert.Null(PhoneRegistry.Touch(huaweiId, "HUAWEI MGA-LX3", "USB", "com.huawei.webview/14.0.2.322", "99.0.4844.88"));
+        Assert.Contains(PhoneRegistry.All(), p => p.Id == huaweiId && p.Engine == 99);
+        Assert.NotNull(PhoneRegistry.Touch(huaweiId, "HUAWEI MGA-LX3", "USB", "com.huawei.webview/14.0.2.322", "75.0.3770.101"));
     }
 }

@@ -71,6 +71,10 @@ public static class WebViewDoctor
     /// <summary>Returns a canonical <c>package/version</c> string, or null when malformed.</summary>
     public static string? Normalize(string? raw) => Parse(raw) is { } w ? $"{w.Package}/{w.Version}" : null;
 
+    /// <summary>True when the WebView is Huawei's OS-locked provider whose app version is not a Chromium milestone.</summary>
+    public static bool IsHuaweiWebView(string pkg) =>
+        pkg.Equals("com.huawei.webview", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>
     /// Actionable update message when the WebView is older than Chromium 105, or null otherwise. The milestone is the
     /// engine's from the user agent when the phone sends it; without it, only a provider whose version is the Chromium
@@ -81,6 +85,13 @@ public static class WebViewDoctor
         if (Parse(webView) is not { } w) return null;
         if ((engine ?? (VersionIsChromium(w.Package) ? w.Major : null)) is not { } major || major >= MinMajor) return null;
         var who = string.IsNullOrWhiteSpace(model) ? "The phone" : model.Trim();
+        if (IsHuaweiWebView(w.Package))
+        {
+            // Huawei's WebView is OS-locked on EMUI devices without GMS (Google Play WebView/Chrome cannot replace it),
+            // and style.css ships @supports not fallbacks for Chromium 80..104. Only warn below RunMajor (80).
+            if (major >= RunMajor) return null;
+            return $"{who} has an outdated Huawei WebView ({major}, {w.Package}); the panel needs Chromium {RunMajor}+ to run at all. Update EMUI or Huawei WebView from Settings › System & updates or Huawei AppGallery.";
+        }
         var how = w.Package.StartsWith("com.android.chrome", StringComparison.OrdinalIgnoreCase)
             || w.Package.StartsWith("com.chrome.", StringComparison.OrdinalIgnoreCase)
             ? "Update Google Chrome from Google Play (it provides WebView on this device)."
