@@ -12,15 +12,15 @@ Direct App Store Connect record: **<https://appstoreconnect.apple.com/apps/68421
 | **Apple App ID (`adamId`)** | `6842184618` |
 | **Team ID** | `7H64C3G53A` |
 | **Platforms** | iOS (15.0+) and macOS (14.0+, Universal `x86_64` + `arm64`) |
-| **Version / Build** | iOS `0.1.0 (4)` from `5fdc921` · macOS `0.1.0 (3)` from `8e919ff` uploaded to TestFlight |
-| **iOS Archive Binary SHA-256 (`0.1.0 (4)`)** | `d1a1d751b7cc56ef5cdf7c58790409d026853677eead1e0685505fe69688697d` (`arm64`, `581,488` B, uploaded `2026-12-03T21:41:53Z`) |
-| **macOS Archive Binary SHA-256 (`0.1.0 (3)`)** | `874d9d6572ac18eae777f11bbcfab48b51e09848492956bf278b25ad716d0ead` (`x86_64,arm64`, uploaded `2026-12-03T18:24:36Z`) |
-| **Prior Builds** | iOS `0.1.0 (3)` (`8e919ff`): `9e57677fcbe98b6fcc933ae80c6d57ee3fd0a50ef91100dedac11b7433726dc4` · `0.1.0 (2)` (`8cf5485`): iOS `789f0af72b4d016b64ecc67d290b8d9c7b9c7d5b930479d5250fead16a4087c2` (`580,304` B), macOS `bca9dfec8534a311217d201692e9fd58800b765bbb432a1e9c23d96d725349ac` (`806,240` B) |
+| **Version / Build** | iOS `0.1.0 (5)` from `f0bf23f5` · macOS `0.1.0 (5)` from `f0bf23f5` uploaded to TestFlight |
+| **iOS Archive Binary SHA-256 (`0.1.0 (5)`)** | `4180cde843e4ab9931dbe7be3d0d53077195296be56cc49f02f65367762c6f84` (`arm64`, `632,624` B, uploaded `2026-12-07T15:53:16Z`, UUID `76f13e9f-68a7-4a9c-aed1-36fc44c2bac8`) |
+| **macOS Archive Binary SHA-256 (`0.1.0 (5)`)** | `9735d5263c67526118521f4b842c563f2a1fc40f7227394e2aec78d72daa5573` (`x86_64,arm64`, `806,240` B, uploaded `2026-12-07T15:57:44Z`, UUID `621d790f-2795-48ea-bed6-1634c337856c`) |
+| **Prior Builds** | `0.1.0 (4)` (`5fdc921`): iOS `d1a1d751b7cc56ef5cdf7c58790409d026853677eead1e0685505fe69688697d` (`arm64`, `581,488` B, uploaded `2026-12-03T21:41:53Z`) · `0.1.0 (3)` (`8e919ff`): iOS `9e57677fcbe98b6fcc933ae80c6d57ee3fd0a50ef91100dedac11b7433726dc4` (uploaded `2026-12-03T18:21:09Z`), macOS `874d9d6572ac18eae777f11bbcfab48b51e09848492956bf278b25ad716d0ead` (`x86_64,arm64`, uploaded `2026-12-03T18:24:36Z`) · `0.1.0 (2)` (`8cf5485`): iOS `789f0af72b4d016b64ecc67d290b8d9c7b9c7d5b930479d5250fead16a4087c2` (`580,304` B), macOS `bca9dfec8534a311217d201692e9fd58800b765bbb432a1e9c23d96d725349ac` (`806,240` B) |
 
-If a newer build (`build 5+`) is ever needed later, run from `Mac17,9`:
+If a newer build (`build 6+`) is ever needed later, run from `Mac17,9`:
 
 ```sh
-cd /Users/mziwamadoda/Projects/JolaCorp/phonebox && python3 scripts/testflight-apple.py --platform both --build-number 5 --verify-export --upload
+cd /Users/mziwamadoda/Projects/JolaCorp/phonebox && python3 scripts/testflight-apple.py --platform both --build-number 6 --verify-export --upload
 ```
 
 ---

@@ -12,15 +12,17 @@
 
 ## Phase 2 — TestFlight Build Install & App Store Connect Public Release (`0.1.0`) [Next]
 
-- [ ] Install iOS `0.1.0 (4)` (once **Ready to Test**) and macOS `0.1.0 (3)` from TestFlight on iPhone & Mac (Rule #69).
+- [ ] Install iOS `0.1.0 (5)` and macOS `0.1.0 (5)` from TestFlight on iPhone & Mac once App Store Connect marks them **Ready to Test** (Rule #69).
 - [ ] Capture and upload platform App Store screenshots (iPhone 6.7"/6.9" and macOS desktop sizes).
 - [ ] Populate App Privacy, Export Compliance, URLs, and App Review Notes from [docs/APP-STORE-RELEASE.md](docs/APP-STORE-RELEASE.md) in App Store Connect (`https://appstoreconnect.apple.com/apps/6842184618`).
-- [ ] Submit iOS (`0.1.0 (4)`) and macOS (`0.1.0 (3)`) for App Review.
+- [ ] Submit iOS `0.1.0 (5)` and macOS `0.1.0 (5)` for App Review.
 
-## Phase 3 — Upstream Sync & Next Build (`0.1.1` / `1.0.0`, `build 5+`)
+## Phase 3 — Upstream Sync (`0.10.14`) & Next Build (`build 6+`)
 
 - [x] Merge upstream `ersinkoc/phonebox` `v0.10.10` (`57161af`) cleanly onto `JolaCorp/phonebox` `main`.
-- [x] Land Android keep-awake (`d432a18`) and Huawei EMUI WebView fix (`3c089bf`), rebuild local `osx-arm64` `PhoneBoxAgent 0.10.10`, and verify live `HUAWEI MGA-LX3` connection (`webviewProblem: null`).
-- [ ] Build the updated Android APK (`d432a18` + `3c089bf`) via `vm-linux/arch-desktop` GitLab CI (Rules #52/#60) when ready.
-- [ ] Bump marketing/build version (`--build-number 5` or higher) and validate Apple shells via `cd /Users/mziwamadoda/Projects/JolaCorp/phonebox && python3 scripts/testflight-apple.py --platform both --build-number 5 --verify-export --upload`.
-- [ ] Keep GitLab mirror `jolacorp/phonebox` and GitHub fork `JolaCorp/phonebox` synchronized with `main`.
+- [x] Land Android keep-awake (`d432a182`) and Huawei EMUI WebView fix (`3c089bf`), rebuild local `osx-arm64` `PhoneBoxAgent 0.10.10`, and verify live `HUAWEI MGA-LX3` connection (`webviewProblem: null`).
+- [x] Merge upstream `ersinkoc/phonebox` `v0.10.14+` (`f0bf23f5`), land macOS `posix_spawn`/orphan-port fix (`e67f294d`), restore OS-locked `com.huawei.webview` exemption alongside `#1255` (`878602ac`), rebuild `PhoneBoxAgent 0.10.14` (`5,737/5,737` `.NET` tests), and upgrade Huawei `7YZYD26618408999` in-place to `PhoneBox-0.10.14.apk` (`versionCode=68`, `chromium: 99`, `webviewProblem: null`).
+- [x] Archive, `--verify-export`, and upload iOS & macOS `0.1.0 (5)` from `f0bf23f5` via `python3 scripts/testflight-apple.py --platform both --build-number 5 --verify-export --upload`.
+- [x] Synchronize GitLab mirror `jolacorp/phonebox` (`ID 131`) and GitHub fork `JolaCorp/phonebox` with `main` and tags (`v0.10.11`–`v0.10.14`).
+- [ ] Build the custom-signed fork Android APK (`d432a182` `WAKE_LOCK`) via `vm-linux/arch-desktop` GitLab CI once estate Android keystore & runner authorization are ready (Rules #52/#60).
+- [ ] Bump marketing/build version (`--build-number 6` or higher) on future upstream releases (`0.10.15+`) and validate Apple shells via `cd /Users/mziwamadoda/Projects/JolaCorp/phonebox && python3 scripts/testflight-apple.py --platform both --build-number 6 --verify-export --upload`.
