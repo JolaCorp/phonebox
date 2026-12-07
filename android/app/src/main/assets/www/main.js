@@ -2433,6 +2433,12 @@ const photoBg = new Map(); // page id -> { layer, front, inflight, nextAt, urls,
 function pageBgDim(pb) { return pb?.dim != null && Number.isFinite(+pb.dim) ? Math.max(0, Math.min(90, +pb.dim)) : 45; }
 // A photo background's blur, 0-20 px like the wallpaper's; anything else reads as none.
 function pageBgBlur(pb) { return Number.isFinite(+pb?.blur) ? Math.max(0, Math.min(20, +pb.blur)) : 0; }
+// The crop of a page's own picture: its place in percent (the middle when unset) and its zoom, 1-4. The picture grows
+// from that same place, so 0 and 100 stay the picture's edges at any zoom.
+function pageBgCrop(pb) {
+  const num = (v, def, min, max) => v != null && Number.isFinite(+v) ? Math.max(min, Math.min(max, +v)) : def;
+  return { x: num(pb?.cropX, 50, 0, 100), y: num(pb?.cropY, 50, 0, 100), zoom: num(pb?.cropZoom, 100, 100, 400) / 100 };
+}
 
 // A page's own picture: one layer under the same shade as the slideshow. Its revision is in the address, so an
 // unchanged picture comes from the cache; a load that fails (the phone's Wi-Fi not up yet) is tried again, later each
@@ -2441,6 +2447,9 @@ function pagePicture(p) {
   const dim = pageBgDim(p.photoBg);
   const bg = h('div', 'page-bg');
   bg.style.setProperty('--pb-blur', `${pageBgBlur(p.photoBg)}px`);
+  const crop = pageBgCrop(p.photoBg);
+  bg.style.setProperty('--pb-crop', `${crop.x}% ${crop.y}%`);
+  bg.style.setProperty('--pb-zoom', String(crop.zoom));
   const img = h('img', 'page-bg-img');
   img.alt = ''; img.decoding = 'async';
   const shade = h('div', 'page-bg-dim');
@@ -3900,7 +3909,7 @@ function applyWallpaper(w = {}) {
 
 function applyTheme() {
   const theme = cfg.display?.theme;
-  const name = ['amoled', 'midnight', 'warm', 'graphite', 'white', 'instrument', 'terminal'].includes(theme) ? theme : 'default';
+  const name = ['amoled', 'midnight', 'warm', 'graphite', 'white', 'instrument', 'terminal', 'neumorphism'].includes(theme) ? theme : 'default';
   document.body.dataset.theme = name;
   // on <html> too: theme-instrument.css sets its colours there, for everything under it (#1260)
   document.documentElement.dataset.theme = name;
@@ -4046,7 +4055,7 @@ export async function loadWork() {
 }
 
 export async function loadProcs() {
-  try { D.procs = await api('/procs?top=150'); emit('procs'); } catch (_) {}
+  try { D.procs = await api('/procs?top=200'); emit('procs'); } catch (_) {}
 }
 
 let pushRequest = 0, appliedPushRequest = 0;
@@ -4247,7 +4256,7 @@ export async function poll() {
 // ticks of 250 ms (N = 2 is a half-second on, a half-second off). It only moves while something that pulses is on screen
 // (every page is mounted, side by side, and a stack keeps its other cards in place at opacity 0, so being in the page is not enough), and the
 // tick above is skipped when the panel is not visible or the night screen is up.
-const PULSING = '.sess.busy, .sess.shell, .sess.waiting, .obs-pill.on, .w-onair.on, .dc-mic.on, .radio-card.is-playing, .ls-dot.on';
+const PULSING = '.sess.busy, .sess.shell, .sess.waiting, .obs-pill.on, .w-onair.on, .dc-mic.on, .radio-card.is-playing, .ls-dot.on, .cam-live.on';
 const pulseShown = (el) => { if (el.closest('.stack-item:not(.active)')) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.right > 0 && r.left < innerWidth && r.bottom > 0 && r.top < innerHeight; };
 let beatN = 0;
 export const E_INK_REFRESH_MS = 5000;

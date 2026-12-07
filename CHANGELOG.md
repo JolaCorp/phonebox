@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+## 0.10.18 — 2026-12-07
+
+- **Top memory processes (#1409)**: `/api/procs` now always includes the highest-RAM process groups alongside the highest-CPU ones (and the panel requests `top=200`), so idle high-memory processes are never dropped on busy systems.
+- **Linux Now Playing cover art (#1407)**: include the local file's modification time and size in the `file://` artwork cache key so players like Firefox that overwrite the same `mpris:artUrl` file reload the new cover.
+
+## 0.10.17 — 2026-12-07
+
+- **Neumorphism theme (#1371)**: soft raised and inset surfaces lit from the top left, available in Display › Theme.
+- **Apps to show (#1404)**: optional package filter in the Apps (this device) widget so only chosen apps are shown.
+- **Session completion chimes (#1403)**: prevent duplicate completion notifications triggered by Codex automatic approval reviews.
+
+## 0.10.16 — 2026-12-07
+
+- **Android 5.0 x86 / WebView 86 crash (#1402)**: avoid in-place CSSOM edits on active `<link>` stylesheets in `cq-units.js` and `appearance.js` on older Android WebViews (replace with a `<style>` copy instead), preventing the renderer SIGSEGV a few seconds after launch.
+- **Open on phone device picker (#1320, #1395)**: choose which connected phones respond to *Open on phone* in Settings.
+- **macOS Now Playing helper (#695, #1391)**: read Now Playing from a persistent helper process (`MacMediaStream`) instead of spawning per-poll subprocesses.
+
+- **Crypto widget on a phone without its own internet**: the agent's feed proxy now sends a User-Agent. CoinGecko refused requests without one (403), so a phone that reaches the internet only through the computer (USB) kept showing the prices it cached days ago.
+- **Crypto, exchange and air quality widgets**: a panel that starts before its network is up no longer keeps showing the prices, rates or air reading it cached last time for the whole refresh interval (5 minutes for crypto, an hour for exchange rates). The widget shows the old copy and tries again within a minute.
+
+## 0.10.15 — 2026-12-07
+
+- **Claude quota card (#1386)**: only show the **Monthly spend** ring when window limits are empty (Enterprise / spend-limit accounts), so Pro and Max accounts with extra usage turned on no longer show a third spend ring.
+- **Agent update download stall timeout (#1389)**: abort release asset downloads if no bytes arrive for 60 seconds, delete the partial `.part` file on failure, and log download start and failure in `agent.log`.
+- **Antigravity quotas (#1387)**: keep native Antigravity Gemini limits when fresh CodexBar data omits them.
+- **Windows screen camera (#1385)**: opt-in option to show this computer's screen in a Camera widget on Windows.
+
 - Linux, Now Playing: the volume row now changes the playing app's own volume on Linux too, as it already did on Windows (#1178).
   Before, Linux always changed the whole computer's volume, so turning down a YouTube video also turned down Discord. The agent now matches the MPRIS player
   name (firefox, spotify, vlc) with the app's PulseAudio / PipeWire streams. For KDE's browser integration it uses
