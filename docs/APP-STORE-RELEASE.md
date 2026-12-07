@@ -12,15 +12,15 @@ Direct App Store Connect record: **<https://appstoreconnect.apple.com/apps/68421
 | **Apple App ID (`adamId`)** | `6842184618` |
 | **Team ID** | `7H64C3G53A` |
 | **Platforms** | iOS (15.0+) and macOS (14.0+, Universal `x86_64` + `arm64`) |
-| **Version / Build** | iOS `0.1.0 (7)` from `2d745d27` · macOS `0.1.0 (5)` from `f0bf23f5` uploaded to TestFlight |
-| **iOS Archive Binary SHA-256 (`0.1.0 (7)`)** | `d452a457a46c6ca469265eb4b1ca1d1a8089467a4b52eacfb83aa7af7372067c` (`arm64`, `651,808` B, uploaded `2026-12-07T20:30:51Z`, UUID `c56900ca-dbda-4afe-a476-7d268cda3973`) |
+| **Version / Build** | iOS `0.1.0 (8)` from `e90b0448` · macOS `0.1.0 (5)` from `f0bf23f5` uploaded to TestFlight |
+| **iOS Archive Binary SHA-256 (`0.1.0 (8)`)** | `62a35398e82bc6fd68af18f8dd200b03696ce6285f01eb50c2c219f10708b757` (`arm64`, `651,808` B, uploaded `2026-12-07T21:38:33Z`, UUID `04550247-ebba-4988-9f63-faad0120145a`) |
 | **macOS Archive Binary SHA-256 (`0.1.0 (5)`)** | `9735d5263c67526118521f4b842c563f2a1fc40f7227394e2aec78d72daa5573` (`x86_64,arm64`, `806,240` B, uploaded `2026-12-07T15:57:44Z`, UUID `621d790f-2795-48ea-bed6-1634c337856c`) |
-| **Prior Builds** | `0.1.0 (6)` (`dc570f7a`): iOS `4bf3eeb0be7e5a3769cef34f8cdcbe0cec947a6e4b0352210b88ba5efd4c385e` (`arm64`, `651,808` B, uploaded `2026-12-07T18:37:17Z`, UUID `1bf097dd-e6ff-4e59-ae5b-d7cbed7dbd54`) · `0.1.0 (5)` (`f0bf23f5`): iOS `4180cde843e4ab9931dbe7be3d0d53077195296be56cc49f02f65367762c6f84` (`arm64`, `632,624` B, uploaded `2026-12-07T15:53:16Z`, UUID `76f13e9f-68a7-4a9c-aed1-36fc44c2bac8`) · `0.1.0 (4)` (`5fdc921`): iOS `d1a1d751b7cc56ef5cdf7c58790409d026853677eead1e0685505fe69688697d` (`arm64`, `581,488` B, uploaded `2026-12-03T21:41:53Z`) · `0.1.0 (3)` (`8e919ff`): iOS `9e57677fcbe98b6fcc933ae80c6d57ee3fd0a50ef91100dedac11b7433726dc4` (uploaded `2026-12-03T18:21:09Z`), macOS `874d9d6572ac18eae777f11bbcfab48b51e09848492956bf278b25ad716d0ead` (`x86_64,arm64`, uploaded `2026-12-03T18:24:36Z`) · `0.1.0 (2)` (`8cf5485`): iOS `789f0af72b4d016b64ecc67d290b8d9c7b9c7d5b930479d5250fead16a4087c2` (`580,304` B), macOS `bca9dfec8534a311217d201692e9fd58800b765bbb432a1e9c23d96d725349ac` (`806,240` B) |
+| **Prior Builds** | `0.1.0 (7)` (`2d745d27`): iOS `d452a457a46c6ca469265eb4b1ca1d1a8089467a4b52eacfb83aa7af7372067c` (`arm64`, `651,808` B, uploaded `2026-12-07T20:30:51Z`, UUID `c56900ca-dbda-4afe-a476-7d268cda3973`) · `0.1.0 (6)` (`dc570f7a`): iOS `4bf3eeb0be7e5a3769cef34f8cdcbe0cec947a6e4b0352210b88ba5efd4c385e` (`arm64`, `651,808` B, uploaded `2026-12-07T18:37:17Z`, UUID `1bf097dd-e6ff-4e59-ae5b-d7cbed7dbd54`) · `0.1.0 (5)` (`f0bf23f5`): iOS `4180cde843e4ab9931dbe7be3d0d53077195296be56cc49f02f65367762c6f84` (`arm64`, `632,624` B, uploaded `2026-12-07T15:53:16Z`, UUID `76f13e9f-68a7-4a9c-aed1-36fc44c2bac8`) · `0.1.0 (4)` (`5fdc921`): iOS `d1a1d751b7cc56ef5cdf7c58790409d026853677eead1e0685505fe69688697d` (`arm64`, `581,488` B, uploaded `2026-12-03T21:41:53Z`) · `0.1.0 (3)` (`8e919ff`): iOS `9e57677fcbe98b6fcc933ae80c6d57ee3fd0a50ef91100dedac11b7433726dc4` (uploaded `2026-12-03T18:21:09Z`), macOS `874d9d6572ac18eae777f11bbcfab48b51e09848492956bf278b25ad716d0ead` (`x86_64,arm64`, uploaded `2026-12-03T18:24:36Z`) · `0.1.0 (2)` (`8cf5485`): iOS `789f0af72b4d016b64ecc67d290b8d9c7b9c7d5b930479d5250fead16a4087c2` (`580,304` B), macOS `bca9dfec8534a311217d201692e9fd58800b765bbb432a1e9c23d96d725349ac` (`806,240` B) |
 
-If a newer build (`build 8+`) is ever needed later, run from `Mac17,9`:
+If a newer build (`build 9+`) is ever needed later, run from `Mac17,9`:
 
 ```sh
-cd /Users/mziwamadoda/Projects/JolaCorp/phonebox && python3 scripts/testflight-apple.py --platform both --build-number 8 --verify-export --upload
+cd /Users/mziwamadoda/Projects/JolaCorp/phonebox && python3 scripts/testflight-apple.py --platform both --build-number 9 --verify-export --upload
 ```
 
 ---
