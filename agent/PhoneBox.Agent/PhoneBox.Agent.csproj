@@ -78,6 +78,7 @@
 
   <PropertyGroup Condition="$([MSBuild]::IsOSPlatform('OSX'))">
     <MacPasteboardSource>$(MSBuildProjectDirectory)/Unix/MacPasteboard.m</MacPasteboardSource>
+    <MacSpawnSource>$(MSBuildProjectDirectory)/Unix/MacSpawn.c</MacSpawnSource>
     <MacPasteboardArch Condition="'$(RuntimeIdentifier)' == 'osx-arm64'">-arch arm64</MacPasteboardArch>
     <MacPasteboardArch Condition="'$(RuntimeIdentifier)' == 'osx-x64'">-arch x86_64</MacPasteboardArch>
     <IncludeNativeLibrariesForSelfExtract Condition="'$(PublishSingleFile)' == 'true'">true</IncludeNativeLibrariesForSelfExtract>
@@ -101,6 +102,28 @@
           Condition="'$(PublishSingleFile)' == 'true' and $([MSBuild]::IsOSPlatform('OSX'))">
     <ItemGroup>
       <ResolvedFileToPublish Update="@(ResolvedFileToPublish->WithMetadataValue('RelativePath', 'libPhoneBoxPasteboard.dylib'))"
+                             AssetType="native" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="BuildMacSpawn" Inputs="$(MacSpawnSource)" Outputs="$(IntermediateOutputPath)libPhoneBoxMacSpawn.dylib"
+          Condition="$([MSBuild]::IsOSPlatform('OSX'))">
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <Exec Command="/usr/bin/clang -dynamiclib -O2 -Wall -Wextra $(MacPasteboardArch) -o &quot;$(IntermediateOutputPath)libPhoneBoxMacSpawn.dylib&quot; &quot;$(MacSpawnSource)&quot;" />
+  </Target>
+
+  <Target Name="IncludeMacSpawn" BeforeTargets="AssignTargetPaths" DependsOnTargets="BuildMacSpawn"
+          Condition="$([MSBuild]::IsOSPlatform('OSX'))">
+    <ItemGroup>
+      <None Include="$(IntermediateOutputPath)libPhoneBoxMacSpawn.dylib" Link="libPhoneBoxMacSpawn.dylib"
+            CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="ClassifyMacSpawnForBundle" BeforeTargets="_ComputeFilesToBundle"
+          Condition="'$(PublishSingleFile)' == 'true' and $([MSBuild]::IsOSPlatform('OSX'))">
+    <ItemGroup>
+      <ResolvedFileToPublish Update="@(ResolvedFileToPublish->WithMetadataValue('RelativePath', 'libPhoneBoxMacSpawn.dylib'))"
                              AssetType="native" />
     </ItemGroup>
   </Target>

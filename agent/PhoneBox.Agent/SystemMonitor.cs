@@ -276,19 +276,12 @@ public sealed partial class SystemMonitor(ILogger<SystemMonitor> log, ConfigStor
             WorkingDirectory = AppPaths.NeutralCwd,
         };
         foreach (var arg in args) psi.ArgumentList.Add(arg);
-        using var p = Process.Start(psi)!;
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(TimeSpan.FromSeconds(5));
         try
         {
-            var text = await p.StandardOutput.ReadToEndAsync(cts.Token);
-            await p.WaitForExitAsync(cts.Token);
-            return text;
+            return (await ToolProcess.RunAsync(psi, TimeSpan.FromSeconds(5), ct)).Output;
         }
-        catch (OperationCanceledException)
+        catch (TimeoutException)
         {
-            try { p.Kill(); } catch { }
-            if (ct.IsCancellationRequested) throw;
             return "";
         }
     }
@@ -766,10 +759,7 @@ public sealed partial class SystemMonitor(ILogger<SystemMonitor> log, ConfigStor
     private static async Task<string> RunAsync(string file, string args, CancellationToken ct)
     {
         var psi = new ProcessStartInfo(file, args) { RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = AppPaths.NeutralCwd };
-        using var p = Process.Start(psi)!;
-        var output = await p.StandardOutput.ReadToEndAsync(ct);
-        await p.WaitForExitAsync(ct);
-        return output;
+        return (await ToolProcess.RunAsync(psi, TimeSpan.FromSeconds(10), ct)).Output;
     }
 
 #if WINDOWS

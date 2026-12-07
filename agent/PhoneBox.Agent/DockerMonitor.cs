@@ -274,17 +274,8 @@ public sealed class DockerMonitor(ConfigStore config, ILogger<DockerMonitor> log
             psi.Environment["PATH"] = path;
         }
         foreach (var a in args) psi.ArgumentList.Add(a);
-        using var p = Process.Start(psi)!;
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(20));
-        var stdout = p.StandardOutput.ReadToEndAsync(timeout.Token);
-        var stderr = p.StandardError.ReadToEndAsync(timeout.Token);
-        try
-        {
-            await p.WaitForExitAsync(timeout.Token);
-            return (p.ExitCode, await stdout, await stderr);
-        }
-        catch (OperationCanceledException) { try { p.Kill(true); } catch { } throw; }
+        var r = await ToolProcess.RunAsync(psi, TimeSpan.FromSeconds(20), ct);
+        return (r.ExitCode, r.Output, r.Error);
     }
 
     private static IReadOnlyList<string> FindClis()

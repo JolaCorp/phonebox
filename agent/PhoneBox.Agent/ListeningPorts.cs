@@ -20,6 +20,7 @@ internal static class ListeningPorts
     /// An IPv6 socket may refuse IPv4 (on Windows it does by default), so the family the process chose is kept.
     /// </summary>
     internal readonly record struct Listener(IPAddress Address, int Port);
+    internal readonly record struct PortOwner(int Pid, string Name, string? ExecutablePath);
 
     /// <summary>
     /// Lists the loopback (or all-interfaces) TCP listening ports of <paramref name="pid"/>, lowest first; a port open on
@@ -112,16 +113,49 @@ internal static class ListeningPorts
 
     /// <summary>
     /// The program whose listener keeps <paramref name="address"/>:<paramref name="port"/> from being opened, as
-    /// "Code (PID 23788)". Windows only, from the same table; null elsewhere or when none is found.
+    /// "Code (PID 23788)". Supported on Windows and macOS; null elsewhere or when none is found.
     /// </summary>
-    public static string? ProgramOn(IPAddress address, int port)
+    public static string? ProgramOn(IPAddress address, int port) =>
+        OwnerOn(address, port) is { } owner ? $"{owner.Name} (PID {owner.Pid})" : null;
+
+    internal static PortOwner? OwnerOn(IPAddress address, int port)
     {
-        if (!OperatingSystem.IsWindows()) return null;
+        if (port is <= 0 or > 65535) return null;
         try
         {
-            if ((OwnerOf(ReadTcpTable(AfInet), ipv6: false, address, port) ?? OwnerOf(ReadTcpTable(AfInet6), ipv6: true, address, port)) is not { } pid) return null;
-            using var process = Process.GetProcessById(pid);
-            return $"{process.ProcessName} (PID {pid})";
+            if (OperatingSystem.IsWindows())
+            {
+                if ((OwnerOf(ReadTcpTable(AfInet), ipv6: false, address, port)
+                    ?? OwnerOf(ReadTcpTable(AfInet6), ipv6: true, address, port)) is not { } pid)
+                    return null;
+                using var process = Process.GetProcessById(pid);
+                return new PortOwner(pid, process.ProcessName, null);
+            }
+#if !WINDOWS
+            if (OperatingSystem.IsMacOS())
+            {
+                var lsof = ToolProcess.Find("lsof") ?? (File.Exists("/usr/sbin/lsof") ? "/usr/sbin/lsof" : null);
+                if (lsof is null) return null;
+                var start = new ProcessStartInfo(lsof);
+                foreach (var arg in new[] { "-nP", $"-iTCP:{port}", "-sTCP:LISTEN", "-Fptn" })
+                    start.ArgumentList.Add(arg);
+                var result = ToolProcess.RunAsync(start, TimeSpan.FromSeconds(2), CancellationToken.None).GetAwaiter().GetResult();
+                if (ParseMacOwnerPid(result.Output, address, port) is not { } pid) return null;
+                var info = MacSpawn.GetProcessInfo(pid);
+                string? name = null;
+                try
+                {
+                    using var process = Process.GetProcessById(pid);
+                    name = process.ProcessName;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException) { }
+                name = !string.IsNullOrEmpty(name) ? name
+                    : !string.IsNullOrEmpty(info?.ExecutablePath) ? Path.GetFileName(info.Value.ExecutablePath)
+                    : null;
+                return name is not null ? new PortOwner(pid, name, info?.ExecutablePath) : null;
+            }
+#endif
+            return null;
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -275,5 +309,48 @@ internal static class ListeningPorts
                 ports.Add(new Listener(address, port));
         }
         return ports;
+    }
+
+    internal static int? ParseMacOwnerPid(string output, IPAddress address, int port)
+    {
+        if (string.IsNullOrEmpty(output) || port is <= 0 or > 65535) return null;
+        var target = Plain(address);
+        var wantV6 = target.AddressFamily == AddressFamily.InterNetworkV6;
+        int? currentPid = null;
+        string? type = null;
+        foreach (var raw in output.Split('\n'))
+        {
+            var line = raw.TrimEnd('\r');
+            if (line.Length > 1 && line[0] == 'p')
+            {
+                currentPid = int.TryParse(line[1..], NumberStyles.None, CultureInfo.InvariantCulture, out var pid) && pid > 0
+                    ? pid : null;
+                type = null;
+                continue;
+            }
+            if (line.Length > 0 && line[0] == 'f') { type = null; continue; }
+            if (line.Length > 1 && line[0] == 't') { type = line[1..]; continue; }
+            if (line.Length < 2 || line[0] != 'n' || currentPid is not { } ownerPid) continue;
+            var name = line[1..];
+            var colon = name.LastIndexOf(':');
+            if (colon <= 0 || name.Contains("->", StringComparison.Ordinal)) continue;
+            if (!int.TryParse(name[(colon + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var boundPort)
+                || boundPort != port)
+                continue;
+            var host = name[..colon].Trim('[', ']');
+            var matches = host == "*"
+                ? type == (wantV6 ? "IPv6" : "IPv4")
+                : host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+                    ? target.Equals(IPAddress.Loopback) || target.Equals(IPAddress.Any)
+                    : IPAddress.TryParse(host, out var parsed) && MatchesAddress(Plain(parsed), target, wantV6);
+            if (matches) return ownerPid;
+        }
+        return null;
+
+        static bool MatchesAddress(IPAddress bound, IPAddress target, bool wantV6) =>
+            bound.Equals(target)
+            || bound.Equals(wantV6 ? IPAddress.IPv6Any : IPAddress.Any)
+            || (target.Equals(IPAddress.Any) && bound.AddressFamily == AddressFamily.InterNetwork)
+            || (target.Equals(IPAddress.IPv6Any) && bound.AddressFamily == AddressFamily.InterNetworkV6);
     }
 }

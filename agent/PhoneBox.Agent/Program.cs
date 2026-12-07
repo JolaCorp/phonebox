@@ -47,6 +47,7 @@ AppPaths.RestrictConfig(configPath);
 var configStore = new ConfigStore(configPath);
 configStore.PersistGenerated(); // keep the Wi-Fi token stable across restarts
 var lanCfg = configStore.Get().Lan;
+var orphanNotes = ReapOrphanAgentPorts(Port, lanCfg);
 // a port Windows reserves or another program holds would stop the whole agent when it starts listening: Wi-Fi stays off
 // instead, and Settings says why (/api/lan "portProblem")
 var lanPortProblem = lanCfg.Enabled && lanCfg.Port != Port ? Lan.PortProblem(lanCfg.Port) : null;
@@ -174,6 +175,7 @@ builder.Services.AddSingleton(sp => new HostFailure(() => sp.GetServices<IHosted
 builder.Services.AddHostedService(sp => sp.GetRequiredService<HostFailure>());
 
 var app = builder.Build();
+foreach (var note in orphanNotes) app.Logger.LogWarning("{Note}", note);
 // #710: a local port another program holds, or one Windows reserves, stopped the agent as it started, silently, and the
 // background services' cancellations buried the reason in the log. Checked before anything starts, so the reason is the only line.
 var portProblem = Lan.PortProblem(Port, IPAddress.Loopback);
@@ -1678,4 +1680,54 @@ public partial class Program
         error.Contains(KeySender.AccessibilityHint, StringComparison.Ordinal)
             ? KeySender.AccessibilityHint
             : "The shortcut failed. The agent log on the computer has the details.";
+
+    internal static List<string> ReapOrphanAgentPorts(int localPort, LanConfig lanCfg)
+    {
+        var notes = new List<string>();
+#if !WINDOWS
+        if (!OperatingSystem.IsMacOS()) return notes;
+        if (TryReapOrphanAgentOnPort(IPAddress.Loopback, localPort, localPort) is { } localNote)
+            notes.Add(localNote);
+        if (lanCfg.Enabled && lanCfg.Port != localPort && TryReapOrphanAgentOnPort(IPAddress.Any, lanCfg.Port, localPort) is { } lanNote)
+            notes.Add(lanNote);
+#endif
+        return notes;
+    }
+
+#if !WINDOWS
+    private static string? TryReapOrphanAgentOnPort(IPAddress address, int port, int localPort)
+    {
+        if (Lan.PortProblem(port, address) != "in-use") return null;
+        if (ListeningPorts.OwnerOn(address, port) is not { } owner || owner.Pid == Environment.ProcessId) return null;
+        if (MacSpawn.GetProcessInfo(owner.Pid) is not { } info) return null;
+        var isPhoneBox = SameExecutablePath(info.ExecutablePath, Environment.ProcessPath)
+            || (owner.Name == "PhoneBoxAgent" && info.ParentPid == 1);
+        if (!isPhoneBox) return null;
+
+        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+        try
+        {
+            using var response = client.GetAsync($"http://127.0.0.1:{localPort}/api/info").GetAwaiter().GetResult();
+            if (response.IsSuccessStatusCode) return null;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or OperationCanceledException) { }
+
+        if (!MacSpawn.KillPid(owner.Pid, 9)) return null;
+        var deadline = Environment.TickCount64 + 2000;
+        while (Lan.PortProblem(port, address) == "in-use" && Environment.TickCount64 < deadline)
+            Thread.Sleep(50);
+
+        return $"reaped unresponsive PhoneBoxAgent PID {owner.Pid} (ppid {info.ParentPid}) holding port {port}";
+
+        static bool SameExecutablePath(string? a, string? b)
+        {
+            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
+            var dirA = Path.GetDirectoryName(a);
+            var dirB = Path.GetDirectoryName(b);
+            return !string.IsNullOrEmpty(dirA) && !string.IsNullOrEmpty(dirB)
+                && string.Equals(Path.GetFileName(a), Path.GetFileName(b), StringComparison.Ordinal)
+                && UpdateService.SameFolder(dirA, dirB);
+        }
+    }
+#endif
 }

@@ -86,6 +86,22 @@ public sealed class ListeningPortsTests
     }
 
     [Fact]
+    public void ParseMacOwnerPidMatchesAddressAndFamily()
+    {
+        const string output =
+            "p101\nf10\ntIPv4\nn127.0.0.1:8765->127.0.0.1:55000\nf11\ntIPv4\nn192.168.1.10:8765\n"
+            + "p202\nf12\ntIPv6\nn*:8765\n"
+            + "p303\nf13\ntIPv4\nn127.0.0.1:8765\n"
+            + "p404\nf14\ntIPv4\nn*:8766\n";
+
+        Assert.Equal(303, ListeningPorts.ParseMacOwnerPid(output, IPAddress.Loopback, 8765));
+        Assert.Equal(202, ListeningPorts.ParseMacOwnerPid(output, IPAddress.IPv6Loopback, 8765));
+        Assert.Equal(404, ListeningPorts.ParseMacOwnerPid(output, IPAddress.Any, 8766));
+        Assert.Null(ListeningPorts.ParseMacOwnerPid(output, IPAddress.Loopback, 9999));
+        Assert.Null(ListeningPorts.ParseMacOwnerPid("p505\nf1\ntIPv4\nn127.0.0.1:8765->127.0.0.1:1234\n", IPAddress.Loopback, 8765));
+    }
+
+    [Fact]
     public void WindowsOwnerPidTablesKeepOnlyTheProcessesLoopbackListeners()
     {
         var v4 = Table(ListeningPorts.Ipv4RowSize,
@@ -168,7 +184,7 @@ public sealed class ListeningPortsTests
     }
 
     [Fact]
-    public void ProgramOnNamesThisProcessOnWindows()
+    public void ProgramOnNamesThisProcessOnWindowsAndMacOs()
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -176,7 +192,10 @@ public sealed class ListeningPortsTests
         {
             var port = ((IPEndPoint)listener.LocalEndpoint).Port;
             using var self = System.Diagnostics.Process.GetCurrentProcess();
-            Assert.Equal(OperatingSystem.IsWindows() ? $"{self.ProcessName} (PID {self.Id})" : null, ListeningPorts.ProgramOn(IPAddress.Loopback, port));
+            var expected = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+                ? $"{self.ProcessName} (PID {self.Id})"
+                : null;
+            Assert.Equal(expected, ListeningPorts.ProgramOn(IPAddress.Loopback, port));
         }
         finally { listener.Stop(); }
     }

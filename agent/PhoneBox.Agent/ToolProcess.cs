@@ -26,6 +26,10 @@ internal static class ToolProcess
         start.RedirectStandardOutput = start.RedirectStandardError = true;
         start.RedirectStandardInput = stdin is not null;
         start.WorkingDirectory = AppPaths.NeutralCwd;
+#if !WINDOWS
+        if (OperatingSystem.IsMacOS())
+            return await MacSpawn.RunAsync(start, timeout, ct, stdin);
+#endif
         using var process = Process.Start(start) ?? throw new IOException("Could not start " + start.FileName);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(timeout);

@@ -392,15 +392,51 @@ public sealed partial class QuotaMonitor
         start.CreateNoWindow = true;
         start.RedirectStandardInput = start.RedirectStandardOutput = start.RedirectStandardError = true;
         start.WorkingDirectory = AppPaths.NeutralCwd;
-        using var process = Process.Start(start) ?? throw new IOException("Could not start " + start.FileName);
-        try { process.StandardInput.Close(); }
-        catch (Exception ex) when (ex is IOException or ObjectDisposedException) { }
 
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(timeout);
         using var runCts = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
         var runToken = runCts.Token;
         var authDetected = 0;
+
+#if !WINDOWS
+        if (OperatingSystem.IsMacOS())
+        {
+            using var proc = MacSpawn.Start(start, redirectStdin: false);
+            var macOutTask = ReadStreamAsync(proc.StandardOutput, maxChars: (1 << 20) + 1, allowJson: false, runToken);
+            var macErrTask = ReadStreamAsync(proc.StandardError, maxChars: 64 * 1024, allowJson: true, runToken);
+            try
+            {
+                var exitCode = await proc.ExitTask.WaitAsync(runToken);
+                await Task.WhenAll(macOutTask, macErrTask).WaitAsync(runToken);
+                var outText = await macOutTask;
+                var errText = await macErrTask;
+                if (Volatile.Read(ref authDetected) != 0
+                    || IsAntigravityAuthPrompt(outText)
+                    || IsAntigravityAuthPrompt(errText, allowJson: true))
+                    return new AntigravityUsageRun(AuthRequired: true, Result: null);
+                return new AntigravityUsageRun(AuthRequired: false, new ToolProcess.Result(exitCode, outText, errText));
+            }
+            catch (OperationCanceledException)
+            {
+                proc.KillTree();
+                try { await proc.ExitTask.WaitAsync(TimeSpan.FromSeconds(5)); }
+                catch (Exception ex) when (ex is OperationCanceledException or TimeoutException) { }
+                try { await Task.WhenAll(macOutTask, macErrTask).WaitAsync(TimeSpan.FromSeconds(5)); }
+                catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or IOException or ObjectDisposedException) { }
+                ct.ThrowIfCancellationRequested();
+                if (Volatile.Read(ref authDetected) != 0
+                    || (macOutTask.IsCompletedSuccessfully && IsAntigravityAuthPrompt(macOutTask.Result))
+                    || (macErrTask.IsCompletedSuccessfully && IsAntigravityAuthPrompt(macErrTask.Result, allowJson: true)))
+                    return new AntigravityUsageRun(AuthRequired: true, Result: null);
+                throw new TimeoutException(Path.GetFileName(start.FileName) + " timed out");
+            }
+        }
+#endif
+
+        using var process = Process.Start(start) ?? throw new IOException("Could not start " + start.FileName);
+        try { process.StandardInput.Close(); }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException) { }
 
         var outTask = ReadStreamAsync(process.StandardOutput, maxChars: (1 << 20) + 1, allowJson: false, runToken);
         var errTask = ReadStreamAsync(process.StandardError, maxChars: 64 * 1024, allowJson: true, runToken);
