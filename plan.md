@@ -12,17 +12,20 @@
 
 ## Phase 2 — TestFlight Build Install & App Store Connect Public Release (`0.1.0`) [Next]
 
-- [ ] Install iOS `0.1.0 (5)` and macOS `0.1.0 (5)` from TestFlight on iPhone & Mac once App Store Connect marks them **Ready to Test** (Rule #69).
+- [ ] Install iOS `0.1.0 (6)` and macOS `0.1.0 (5)` from TestFlight on iPhone & Mac once App Store Connect marks them **Ready to Test** (Rule #69).
+- [ ] Run `grok login` interactively in Terminal (`grok 2.0.13` installed at `~/.local/bin/grok`) to populate `~/.grok/auth.json` for **Grok Build** quotas.
 - [ ] Capture and upload platform App Store screenshots (iPhone 6.7"/6.9" and macOS desktop sizes).
 - [ ] Populate App Privacy, Export Compliance, URLs, and App Review Notes from [docs/APP-STORE-RELEASE.md](docs/APP-STORE-RELEASE.md) in App Store Connect (`https://appstoreconnect.apple.com/apps/6842184618`).
-- [ ] Submit iOS `0.1.0 (5)` and macOS `0.1.0 (5)` for App Review.
+- [ ] Submit iOS `0.1.0 (6)` and macOS `0.1.0 (5)` for App Review.
 
-## Phase 3 — Upstream Sync (`0.10.14`) & Next Build (`build 6+`)
+## Phase 3 — Upstream Sync (`0.10.14`), Crash/Quota Fixes, & Next Build (`build 7+`)
 
 - [x] Merge upstream `ersinkoc/phonebox` `v0.10.10` (`57161af`) cleanly onto `JolaCorp/phonebox` `main`.
 - [x] Land Android keep-awake (`d432a182`) and Huawei EMUI WebView fix (`3c089bf`), rebuild local `osx-arm64` `PhoneBoxAgent 0.10.10`, and verify live `HUAWEI MGA-LX3` connection (`webviewProblem: null`).
 - [x] Merge upstream `ersinkoc/phonebox` `v0.10.14+` (`f0bf23f5`), land macOS `posix_spawn`/orphan-port fix (`e67f294d`), restore OS-locked `com.huawei.webview` exemption alongside `#1255` (`878602ac`), rebuild `PhoneBoxAgent 0.10.14` (`5,737/5,737` `.NET` tests), and upgrade Huawei `7YZYD26618408999` in-place to `PhoneBox-0.10.14.apk` (`versionCode=68`, `chromium: 99`, `webviewProblem: null`).
 - [x] Archive, `--verify-export`, and upload iOS & macOS `0.1.0 (5)` from `f0bf23f5` via `python3 scripts/testflight-apple.py --platform both --build-number 5 --verify-export --upload`.
+- [x] Fix iOS `NSGenericException` (`URLSession` invalidation) crash (`PinnedSession.swift`, `AgentClient.swift`, `PanelProxyHandler.swift`, `PanelSchemeHandler.swift`, `PanelView.swift`), `LastWorkingHost`/timeout failover, duplicate `.onOpenURL` (`UnpairedView.swift`), and `.large` detent (`Compat.swift`); verify on `iPhone 18 Pro` Simulator and upload iOS `0.1.0 (6)` (`dc570f7a`) to TestFlight (`--verify-export` `EXPORT SUCCEEDED`).
+- [x] Restore Claude (`claude auth login`, `Max · Max 20x`) and Antigravity/Gemini (`agy 1.5.25` + macOS metadata-only Keychain check & `~/.local/bin/agy`, `Lan.cs` primary-LAN-first ordering, `_claudeCredsReadAt = 0` refresh reset, standalone `"gemini"` provider UI/config) quotas in `PhoneBoxAgent 0.10.14` (`5,741/5,741` `.NET` tests), and install `grok 2.0.13` CLI (`~/.local/bin/grok`).
 - [x] Synchronize GitLab mirror `jolacorp/phonebox` (`ID 131`) and GitHub fork `JolaCorp/phonebox` with `main` and tags (`v0.10.11`–`v0.10.14`).
 - [ ] Build the custom-signed fork Android APK (`d432a182` `WAKE_LOCK`) via `vm-linux/arch-desktop` GitLab CI once estate Android keystore & runner authorization are ready (Rules #52/#60).
-- [ ] Bump marketing/build version (`--build-number 6` or higher) on future upstream releases (`0.10.15+`) and validate Apple shells via `cd /Users/mziwamadoda/Projects/JolaCorp/phonebox && python3 scripts/testflight-apple.py --platform both --build-number 6 --verify-export --upload`.
+- [ ] Bump marketing/build version (`--build-number 7` or higher) on future upstream releases (`0.10.15+`) and validate Apple shells via `cd /Users/mziwamadoda/Projects/JolaCorp/phonebox && python3 scripts/testflight-apple.py --platform both --build-number 7 --verify-export --upload`.
