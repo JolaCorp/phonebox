@@ -3993,6 +3993,24 @@ export async function loadQuotas() {
   try { D.quotas = await api('/quotas'); emit('quotas'); } catch (_) {}
 }
 
+let quotasRefreshPromise = null;
+export function refreshQuotas() {
+  if (quotasRefreshPromise) return quotasRefreshPromise;
+  quotasRefreshPromise = (async () => {
+    try {
+      const r = await api('/quotas/refresh', 'POST', 10000);
+      if (r && Array.isArray(r.providers)) {
+        D.quotas = { providers: r.providers, overview: r.overview ?? null };
+        emit('quotas');
+        return D.quotas;
+      }
+    } catch (_) {}
+    await loadQuotas();
+    return D.quotas;
+  })().finally(() => { quotasRefreshPromise = null; });
+  return quotasRefreshPromise;
+}
+
 let llamaSwapEpoch = 0;
 export async function loadLlamaSwap() {
   const mine = ++llamaSwapEpoch;

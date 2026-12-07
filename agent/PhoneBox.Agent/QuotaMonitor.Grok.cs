@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
@@ -9,6 +11,12 @@ public sealed partial class QuotaMonitor
     /// <summary>The Grok CLI's auth file (read only). Tests point it at a file of their own.</summary>
     internal string GrokAuthPath { get; init; } = GrokQuota.DefaultAuthPath();
 
+    /// <summary>For tests: overrides discovery of the unified Grok CLI executable.</summary>
+    internal Func<string?>? FindGrokCli { get; init; }
+
+    /// <summary>For tests: overrides execution of <c>grok usage --json</c>.</summary>
+    internal Func<string, CancellationToken, Task<ToolProcess.Result>>? RunGrokUsageCli { get; init; }
+
     private volatile QuotaProvider? _grok;
     private long _grokNextAt;
     private int _grokFailures;
@@ -18,6 +26,7 @@ public sealed partial class QuotaMonitor
     private string? _grokPlanPrint;
     private long _grokPlanAt;
     private long _grokRefusedAt;
+    private string? _grokAuthStamp;
 
     internal const long GrokHealthyMs = 180_000;
     private const long GrokTokenRecheckMs = 60_000;
@@ -45,6 +54,18 @@ public sealed partial class QuotaMonitor
             _grok = null;
             return;
         }
+        // Pick up a post-launch `grok login` immediately on auth.json change without waiting for backoff/healthy intervals.
+        var stamp = FileStamp(GrokAuthPath);
+        if (_grokAuthStamp is not null && stamp != _grokAuthStamp)
+        {
+            _grokNextAt = 0;
+            _grokRefused = null;
+            _grokRefusedAt = 0;
+            _grokFailures = 0;
+            _grokOffline = 0;
+        }
+        _grokAuthStamp = stamp;
+
         // A clock set back would otherwise hold the next check for as long as it moved; a clock set forward
         // keeps a pending Retry-After instead of asking at once.
         if (_grokNextAt - nowMs > GrokMaxWaitMs) _grokNextAt = nowMs + GrokMaxWaitMs;
@@ -67,7 +88,7 @@ public sealed partial class QuotaMonitor
         }
 
         var auth = GrokQuota.ReadAuth(json, nowMs);
-        if (auth.Kind != GrokQuota.AuthKind.Ready || auth.SignIn is null)
+        if (auth.Kind is not (GrokQuota.AuthKind.Ready or GrokQuota.AuthKind.UnifiedCli) || auth.SignIn is null)
         {
             _grok = KeepGrok(_grok?.Plan ?? "Grok", auth.Kind == GrokQuota.AuthKind.Expired
                 ? "Token expired; it will refresh when Grok runs" : "Not signed in to Grok");
@@ -84,7 +105,9 @@ public sealed partial class QuotaMonitor
             return;
         }
 
-        var (result, retryAfter) = await FetchGrok(signIn, nowMs, ct);
+        var (result, retryAfter) = auth.Kind == GrokQuota.AuthKind.UnifiedCli
+            ? await FetchGrokCliAsync(signIn, nowMs, ct)
+            : await FetchGrok(signIn, nowMs, ct);
         // Retry-After counts from the answer, not from when the request left.
         var answeredMs = nowMs + Math.Max(0, Environment.TickCount64 - started);
         long next;
@@ -225,4 +248,117 @@ public sealed partial class QuotaMonitor
     private QuotaProvider KeepGrok(string plan, string error) =>
         _grok is { Limits.Count: > 0 } prev ? prev with { Plan = plan, Error = error }
             : new QuotaProvider("grok", "Grok", plan, [], null, null, error);
+
+    /// <summary>Returns a metadata stamp (<c>ticks:length</c> or <c>missing</c>) without reading file contents.</summary>
+    internal static string FileStamp(string path)
+    {
+        try
+        {
+            var fi = new FileInfo(path);
+            return fi.Exists ? $"{fi.LastWriteTimeUtc.Ticks}:{fi.Length}" : "missing";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return "missing";
+        }
+    }
+
+    private async Task<(GrokResult Result, TimeSpan? RetryAfter)> FetchGrokCliAsync(
+        GrokQuota.SignIn signIn, long nowMs, CancellationToken ct)
+    {
+        var cli = (FindGrokCli ?? GrokQuota.FindCli)();
+        if (cli is null)
+        {
+            _grokOffline = 0;
+            _grok = KeepGrok(signIn.PlanFallback, "Grok CLI is not installed");
+            return (GrokResult.Failed, null);
+        }
+
+        ToolProcess.Result res;
+        try
+        {
+            if (RunGrokUsageCli is not null)
+            {
+                res = await RunGrokUsageCli(cli, ct);
+            }
+            else
+            {
+                var psi = new ProcessStartInfo(cli);
+                psi.ArgumentList.Add("usage");
+                psi.ArgumentList.Add("--json");
+                psi.Environment["BROWSER"] = "false";
+                psi.Environment["NO_COLOR"] = "1";
+                res = await ToolProcess.RunAsync(psi, TimeSpan.FromSeconds(15), ct, stdin: "");
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (TimeoutException)
+        {
+            if (++_grokOffline > GrokOfflineRetries || _grok is not { Limits.Count: > 0 })
+                _grok = KeepGrok(signIn.PlanFallback, "Could not reach Grok: timed out");
+            return (GrokResult.Offline, null);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
+        {
+            _grokOffline = 0;
+            log.LogDebug("grok cli quota: {Kind}", ex.GetType().Name);
+            _grok = KeepGrok(signIn.PlanFallback, "Could not run Grok CLI");
+            return (GrokResult.Failed, null);
+        }
+
+        if (res.ExitCode != 0)
+        {
+            var diag = res.Error + "\n" + res.Output;
+            if (HasAny(diag, "not logged in", "not signed in", "unauthorized", "401", "expired", "permissiondenied", "permission denied"))
+            {
+                _grokOffline = 0;
+                _grok = KeepGrok(signIn.PlanFallback, GrokRefusedMessage);
+                return (GrokResult.Refused, null);
+            }
+            if (HasAny(diag, "429", "rate limit", "too many requests"))
+            {
+                _grokOffline = 0;
+                return (GrokResult.Limited, TimeSpan.FromMinutes(5));
+            }
+            if (HasAny(diag, "offline", "connect", "dns", "timed out", "econnrefused", "unreachable", "enotfound"))
+            {
+                if (++_grokOffline > GrokOfflineRetries || _grok is not { Limits.Count: > 0 })
+                    _grok = KeepGrok(signIn.PlanFallback, "Could not reach Grok");
+                return (GrokResult.Offline, null);
+            }
+            _grokOffline = 0;
+            log.LogDebug("grok cli quota: exited {Code}", res.ExitCode);
+            _grok = KeepGrok(signIn.PlanFallback, $"Grok CLI failed (exit {res.ExitCode})");
+            return (GrokResult.Failed, null);
+        }
+
+        _grokOffline = 0;
+        var reading = GrokQuota.ParseCliUsage(res.Output, nowMs);
+        if (reading is null)
+        {
+            log.LogDebug("grok cli quota: unrecognized reply ({Length} bytes)", res.Output.Length);
+            _grok = KeepGrok(signIn.PlanFallback, "Grok CLI sent a quota reply this version doesn't recognize");
+            return (GrokResult.Unrecognized, null);
+        }
+
+        var plan = reading.Value.Tier ?? signIn.PlanFallback;
+        List<QuotaLimit> limits = [];
+        if (reading.Value.Percent is { } pct)
+        {
+            var severity = pct >= 95 ? "critical" : pct >= 80 ? "warning" : "normal";
+            limits.Add(new QuotaLimit(reading.Value.Label, pct, reading.Value.ResetsAt, reading.Value.WindowSec, severity));
+        }
+        var error = limits.Count == 0 && !reading.Value.HasPrepaid ? "Grok did not report a usage percent" : null;
+        _grok = new QuotaProvider("grok", "Grok", plan, limits, reading.Value.Extra, nowMs, error);
+        return (GrokResult.Ok, null);
+    }
+
+    private static bool HasAny(string text, params string[] needles)
+    {
+        foreach (var needle in needles)
+        {
+            if (text.Contains(needle, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
+    }
 }

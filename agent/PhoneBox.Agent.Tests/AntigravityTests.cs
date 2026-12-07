@@ -1044,6 +1044,53 @@ public sealed class AntigravityTests
             Directory.Delete(dir, recursive: true);
         }
     }
+
+    [Fact]
+    public async Task RefreshAntigravityBreaksCliBackoffEarlyWhenKeyringSignInAppears()
+    {
+        var monitor = new QuotaMonitor(NullLogger<QuotaMonitor>.Instance);
+        var cliCalls = 0;
+        long tick = 1_000;
+        bool? keyringSignedIn = null;
+        var liveProvider = new QuotaProvider("antigravity", "Antigravity", "Pro",
+            [new QuotaLimit("Weekly", 14.2, null, 604800, "normal")], null, 1000, null);
+
+        Assert.False(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.AuthRequired, null)); },
+            () => tick,
+            CancellationToken.None,
+            _ => Task.FromResult(keyringSignedIn)));
+        Assert.Equal(1, cliCalls);
+
+        // Still inside 30m backoff and not signed in yet -> must NOT relaunch agy.
+        tick = 15_000;
+        Assert.False(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.Ok, liveProvider)); },
+            () => tick,
+            CancellationToken.None,
+            _ => Task.FromResult(keyringSignedIn)));
+        Assert.Equal(1, cliCalls);
+
+        // User signs in via agy/IDE -> keyring presence turns true -> 30m backoff is cleared immediately.
+        tick = 20_000;
+        keyringSignedIn = true;
+        Assert.True(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.Ok, liveProvider)); },
+            () => tick,
+            CancellationToken.None,
+            _ => Task.FromResult(keyringSignedIn)));
+        Assert.Equal(2, cliCalls);
+        Assert.Null(Assert.Single(monitor.Snapshot()).Error);
+    }
 }
 
 [Collection("Process deadline")]

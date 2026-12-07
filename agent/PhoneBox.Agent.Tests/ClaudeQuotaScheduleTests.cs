@@ -778,6 +778,58 @@ public sealed class ClaudeQuotaScheduleTests : IDisposable
     [InlineData("""{"claudeAiOauth":{"accessToken":"t"}}""", true)]
     public void ASignInNeedsAnAccessToken(string? json, bool expected) => Assert.Equal(expected, QuotaMonitor.HasCliSignIn(json));
 
+    [Fact]
+    public async Task CredentialsFileCreationOrReplacementIsPickedUpBeforeWaitScheduleExpires()
+    {
+        // Tick 1 with no file sets _claudeNextAt = _t0 + 3 m; creating .credentials.json 10 s later picks up at once.
+        var agent = Agent();
+        await agent.ClaudeTickAsync(_t0, default);
+        Assert.Equal(0, _api.Calls);
+
+        _api.Respond(HttpStatusCode.Forbidden, "");
+        SignIn("token-initial", _t0 + 3_600_000);
+        await agent.ClaudeTickAsync(_t0 + 10_000, default);
+        Assert.Equal(1, _api.Calls);
+
+        // Inside the 1 m error backoff after 403, replacing .credentials.json picks up the new token immediately.
+        _api.Respond(HttpStatusCode.OK, Usage);
+        SignIn("token-replaced-with-longer-payload", _t0 + 7_200_000);
+        await agent.ClaudeTickAsync(_t0 + 20_000, default);
+        Assert.Equal(2, _api.Calls);
+        Assert.Equal("token-replaced-with-longer-payload", _api.LastToken);
+        Assert.Null(Claude(agent).Error);
+    }
+
+    [Fact]
+    public async Task RenewedKeychainTokenClearsRefusalAndScheduleImmediately()
+    {
+        _keychain = SignInJson("revoked-keychain-token", _t0 + 7_200_000);
+        _api.Respond(HttpStatusCode.Unauthorized, "");
+        var agent = Agent();
+        await agent.ClaudeTickAsync(_t0, default);
+        Assert.Equal(1, _api.Calls);
+
+        // Same token after 30 s stays refused.
+        await agent.ClaudeTickAsync(_t0 + 30_000, default);
+        Assert.Equal(1, _api.Calls);
+
+        // After user re-authenticates into Keychain, the 60 s recheck picks up the new token immediately (< 30 m refusal window).
+        _keychain = SignInJson("renewed-keychain-token", _t0 + 7_200_000);
+        _api.Respond(HttpStatusCode.OK, Usage);
+        await agent.ClaudeTickAsync(_t0 + 2 * Minute, default);
+        Assert.Equal(2, _api.Calls);
+        Assert.Equal("renewed-keychain-token", _api.LastToken);
+        Assert.Null(Claude(agent).Error);
+    }
+
+    [Fact]
+    public async Task RefreshNowAsyncWakesEvenBeforeBackgroundLoopStarts()
+    {
+        var before = Wake.Count;
+        await Agent().RefreshNowAsync(CancellationToken.None);
+        Assert.True(Wake.Count > before);
+    }
+
     private sealed class FakeAnthropic : HttpMessageHandler
     {
         private Func<HttpResponseMessage> _next = () => new HttpResponseMessage(HttpStatusCode.InternalServerError);

@@ -15,7 +15,7 @@ internal static class GrokQuota
     /// <summary>A token this close to <c>expires_at</c> is not sent. The Grok CLI refreshes it.</summary>
     internal const long TokenMarginMs = 60_000;
 
-    internal enum AuthKind { None, Expired, Ready }
+    internal enum AuthKind { None, Expired, Ready, UnifiedCli }
 
     internal readonly record struct Auth(AuthKind Kind, SignIn? SignIn);
 
@@ -34,9 +34,34 @@ internal static class GrokQuota
         return Path.Combine(root, "auth.json");
     }
 
+    /// <summary>Finds the Grok CLI binary on PATH or in standard per-user / Homebrew locations.</summary>
+    internal static string? FindCli() => ToolProcess.Find("grok") ?? GrokCliCandidates(
+        OperatingSystem.IsWindows(),
+        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        Environment.GetEnvironmentVariable("GROK_HOME")).FirstOrDefault(File.Exists);
+
+    /// <summary>Standard locations where the Grok CLI installer places <c>grok</c> outside launchd PATH.</summary>
+    internal static IEnumerable<string> GrokCliCandidates(bool windows, string home, string? grokHome)
+    {
+        var exe = windows ? "grok.exe" : "grok";
+        if (!string.IsNullOrWhiteSpace(grokHome))
+            yield return Path.Combine(grokHome.Trim(), "bin", exe);
+        if (!string.IsNullOrWhiteSpace(home))
+        {
+            yield return Path.Combine(home, ".local", "bin", exe);
+            yield return Path.Combine(home, ".grok", "bin", exe);
+        }
+        if (!windows)
+        {
+            yield return Path.Combine("/opt/homebrew/bin", "grok");
+            yield return Path.Combine("/usr/local/bin", "grok");
+        }
+    }
+
     /// <summary>
     /// Picks the SuperGrok entry (<c>https://auth.x.ai::…</c>), then the legacy
-    /// <c>https://accounts.x.ai/sign-in</c> entry. An expired entry is not returned.
+    /// <c>https://accounts.x.ai/sign-in</c> entry (<see cref="AuthKind.Ready"/>), and otherwise the unified CLI
+    /// <c>cursor::session</c> entry (<see cref="AuthKind.UnifiedCli"/>). An expired entry is not returned.
     /// A management key (<c>xai-</c>) or a cookie header is ignored.
     /// </summary>
     internal static Auth ReadAuth(string json, long nowMs)
@@ -47,13 +72,14 @@ internal static class GrokQuota
         using (doc)
         {
             if (doc.RootElement.ValueKind != JsonValueKind.Object) return new Auth(AuthKind.None, null);
-            SignIn? preferred = null, legacy = null;
+            SignIn? preferred = null, legacy = null, unified = null;
             var expired = false;
             foreach (var prop in doc.RootElement.EnumerateObject())
             {
                 if (prop.Value.ValueKind != JsonValueKind.Object) continue;
                 var where = prop.Name.StartsWith("https://auth.x.ai::", StringComparison.Ordinal) ? 1
-                    : prop.Name == "https://accounts.x.ai/sign-in" ? 2 : 0;
+                    : prop.Name == "https://accounts.x.ai/sign-in" ? 2
+                    : prop.Name == "cursor::session" ? 3 : 0;
                 if (where == 0) continue;
                 switch (Classify(prop.Value, nowMs))
                 {
@@ -62,6 +88,10 @@ internal static class GrokQuota
                         break;
                     case EntryKind.Ready when where == 2 && legacy is null:
                         legacy = ToSignIn(prop.Value);
+                        break;
+                    case EntryKind.Ready when where == 3 && unified is null:
+                        if (Str(prop.Value, "key") is { Length: > 0 } token)
+                            unified = new SignIn(token, "Grok");
                         break;
                     case EntryKind.Expired:
                         expired = true;
@@ -72,7 +102,42 @@ internal static class GrokQuota
                 }
             }
             if ((preferred ?? legacy) is { } chosen) return new Auth(AuthKind.Ready, chosen);
+            if (unified is not null) return new Auth(AuthKind.UnifiedCli, unified);
             return new Auth(expired ? AuthKind.Expired : AuthKind.None, null);
+        }
+    }
+
+    /// <summary>Parses structured JSON from <c>grok usage --json</c>.</summary>
+    internal static Reading? ParseCliUsage(string json, long nowMs)
+    {
+        _ = nowMs;
+        JsonDocument doc;
+        try { doc = JsonDocument.Parse(json); }
+        catch (JsonException) { return null; }
+        using (doc)
+        {
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return null;
+            if (Str(root, "status") is { Length: > 0 } status
+                && !string.Equals(status.Trim(), "ok", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            double? percent = Finite(Prop(root, "usedPercent")) is { } p
+                ? Math.Round(Math.Clamp(p, 0, 100), 1)
+                : null;
+            var resetsAt = IsoMs(Str(root, "resetsAt"));
+            var (label, windowSec) = Str(root, "period")?.Trim().ToLowerInvariant() switch
+            {
+                "weekly" => ("Weekly", (long?)(7 * 86400L)),
+                "monthly" => ("Monthly", (long?)(30 * 86400L)),
+                "daily" => ("Daily", (long?)86400L),
+                "5h" or "5-hour" => ("5-hour", (long?)(5 * 3600L)),
+                _ => ("Credits", (long?)null),
+            };
+            var tier = PlanName(Str(root, "plan"));
+            var extra = PayAsYouGoText(Prop(root, "payAsYouGo"));
+            if (percent is null && resetsAt is null && extra is null) return null;
+            return new Reading(percent, resetsAt, windowSec, label, tier, extra, extra is not null);
         }
     }
 
@@ -241,6 +306,19 @@ internal static class GrokQuota
         if (prepaidUsd is { } usd)
             parts.Add("Prepaid $" + usd.ToString("0.00", CultureInfo.InvariantCulture));
         return parts.Count == 0 ? null : string.Join(" · ", parts);
+    }
+
+    private static string? PayAsYouGoText(JsonElement payg)
+    {
+        if (payg.ValueKind != JsonValueKind.Object) return null;
+        if (Finite(Prop(payg, "usedCents")) is not { } usedCents || usedCents < 0) return null;
+        var used = (usedCents / 100d).ToString("0.00", CultureInfo.InvariantCulture);
+        if (Finite(Prop(payg, "limitCents")) is { } limitCents && limitCents > 0)
+        {
+            var limit = (limitCents / 100d).ToString("0.00", CultureInfo.InvariantCulture);
+            return $"Pay-as-you-go ${used} / ${limit}";
+        }
+        return $"Pay-as-you-go ${used}";
     }
 
     private static long? IsoMs(string? value) =>

@@ -94,7 +94,8 @@ public sealed partial class QuotaMonitor
         FindAntigravityCli,
         async (cli, token) => await ReadAntigravityCliOutcomeAsync(cli, token, signedIn: await AntigravitySignedInHereAsync(token)),
         static () => Environment.TickCount64,
-        ct);
+        ct,
+        AntigravitySignedInHereAsync);
 
     internal async Task<bool> RefreshAntigravityOnceAsync(
         Func<IEnumerable<AntigravityEndpoint>> findEndpoints,
@@ -102,7 +103,8 @@ public sealed partial class QuotaMonitor
         Func<string?> findCli,
         Func<string, CancellationToken, Task<AntigravityCliRead>> readCli,
         Func<long> clock,
-        CancellationToken ct)
+        CancellationToken ct,
+        Func<CancellationToken, Task<bool?>>? isSignedIn = null)
     {
         if (!IsAntigravityEnabled())
         {
@@ -131,41 +133,48 @@ public sealed partial class QuotaMonitor
             _antigravityCliFailedAt = 0;
             _antigravityNeedsSignIn = false;
         }
-        else if (AntigravityCliDue(_antigravityCliFailedAt, clock()))
+        else
         {
-            AntigravityCliRead cliRead;
-            try
-            {
-                cliRead = await readCli(cli, ct);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception ex) when (ex is IOException or TimeoutException or JsonException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
-            {
-                log.LogDebug("Antigravity CLI quota refresh failed ({Kind})", ex.GetType().Name);
-                cliRead = new AntigravityCliRead(AntigravityCliOutcome.Unavailable, null);
-            }
-
-            if (!IsAntigravityEnabled())
-            {
-                ResetAntigravityState();
-                return false;
-            }
-
-            if (cliRead.Outcome == AntigravityCliOutcome.Ok && cliRead.Provider is not null)
-            {
-                _antigravity = cliRead.Provider;
+            if (_antigravityNeedsSignIn && !AntigravityCliDue(_antigravityCliFailedAt, clock())
+                && isSignedIn is not null && await isSignedIn(ct) == true)
                 _antigravityCliFailedAt = 0;
-                _antigravityNeedsSignIn = false;
-                return true;
-            }
 
-            // a CLI that is not signed in can open Antigravity's sign-in on each run (#861): after a failed read it is
-            // asked again only after AntigravityCliRetryMs, while the app's own server is still read on every refresh
-            _antigravityCliFailedAt = clock();
-            _antigravityNeedsSignIn = cliRead.Outcome == AntigravityCliOutcome.AuthRequired;
-            log.LogInformation(_antigravityNeedsSignIn
-                ? "Antigravity CLI needs sign-in: asked again in 30 minutes"
-                : "Antigravity CLI gave no quota (not signed in?): asked again in 30 minutes");
+            if (AntigravityCliDue(_antigravityCliFailedAt, clock()))
+            {
+                AntigravityCliRead cliRead;
+                try
+                {
+                    cliRead = await readCli(cli, ct);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch (Exception ex) when (ex is IOException or TimeoutException or JsonException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+                {
+                    log.LogDebug("Antigravity CLI quota refresh failed ({Kind})", ex.GetType().Name);
+                    cliRead = new AntigravityCliRead(AntigravityCliOutcome.Unavailable, null);
+                }
+
+                if (!IsAntigravityEnabled())
+                {
+                    ResetAntigravityState();
+                    return false;
+                }
+
+                if (cliRead.Outcome == AntigravityCliOutcome.Ok && cliRead.Provider is not null)
+                {
+                    _antigravity = cliRead.Provider;
+                    _antigravityCliFailedAt = 0;
+                    _antigravityNeedsSignIn = false;
+                    return true;
+                }
+
+                // a CLI that is not signed in can open Antigravity's sign-in on each run (#861): after a failed read it is
+                // asked again only after AntigravityCliRetryMs, while the app's own server is still read on every refresh
+                _antigravityCliFailedAt = clock();
+                _antigravityNeedsSignIn = cliRead.Outcome == AntigravityCliOutcome.AuthRequired;
+                log.LogInformation(_antigravityNeedsSignIn
+                    ? "Antigravity CLI needs sign-in: asked again in 30 minutes"
+                    : "Antigravity CLI gave no quota (not signed in?): asked again in 30 minutes");
+            }
         }
 
         if (endpoints.Length == 0 && cli is null)

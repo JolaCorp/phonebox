@@ -253,6 +253,10 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
     private int _claudeFailures;          // consecutive failed requests, for the back-off
     private long _nextCodexBar;
     private long _nextAntigravity;
+    private readonly Lock _passLock = new();
+    private TaskCompletionSource _passWaiter = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private long _completedWake;
+    private bool _loopRunning;
     private volatile IReadOnlyList<QuotaProvider> _external = [];
     private volatile QuotaOverview? _overview;
 
@@ -471,87 +475,152 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
     internal void SaveClaudeCache(QuotaProvider reading) =>
         WriteShared(ClaudeCachePath, JsonSerializer.Serialize(reading, ConfigStore.WriteOpts));
 
+    /// <summary>
+    /// Wakes the usage loop and waits (up to 10 s while running) for a fresh pass so manual quota refreshes see
+    /// newly written CLI sign-ins immediately.
+    /// </summary>
+    internal async Task RefreshNowAsync(CancellationToken ct)
+    {
+        Wake.Now();
+        var targetWake = Wake.Count;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(TimeSpan.FromSeconds(10));
+        try
+        {
+            while (true)
+            {
+                Task waiter;
+                lock (_passLock)
+                {
+                    if (!_loopRunning || _completedWake >= targetWake) return;
+                    waiter = _passWaiter.Task;
+                }
+                await waiter.WaitAsync(budget.Token);
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+        catch (TimeoutException) { }
+    }
+
+    private void SignalPassComplete(long completedWake)
+    {
+        lock (_passLock)
+        {
+            if (completedWake > _completedWake) _completedWake = completedWake;
+            var prev = _passWaiter;
+            _passWaiter = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            prev.TrySetResult();
+        }
+    }
+
     private async Task RunUsageLoopAsync(CancellationToken ct)
     {
         LoadClaudeCache(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         var wakes = Wake.Count;
-        while (!ct.IsCancellationRequested)
+        lock (_passLock) _loopRunning = true;
+        try
         {
-            // Capture before the poll so a /api/refresh during CodexBar/Claude work still ends the wait below.
-            var wake = Wake.Pending;
-            // /api/refresh (Wake.Now) must re-poll CodexBar, Claude credentials and Antigravity; otherwise a fresh sign-in waits for retry.
-            if (Wake.Count != wakes)
+            while (!ct.IsCancellationRequested)
             {
-                wakes = Wake.Count;
-                _nextCodexBar = 0;
-                _claudeCredsReadAt = 0;
-                OnAntigravityManualRefresh(Environment.TickCount64);
-            }
-            if (Environment.TickCount64 >= _nextCodexBar)
-            {
-                var path = ToolProcess.Find("codexbar");
-                try
+                // Capture before the poll so a /api/refresh during CodexBar/Claude work still ends the wait below.
+                var wake = Wake.Pending;
+                // /api/refresh or /api/quotas/refresh (Wake.Now) must re-poll right away; otherwise a fresh sign-in waits for retry.
+                if (Wake.Count != wakes)
                 {
-                    if (path is null)
-                        _external = _external.Select(p => p with { Error = "CodexBar is not installed" }).ToList();
-                    else
+                    wakes = Wake.Count;
+                    _nextCodexBar = 0;
+                    _claudeCredsReadAt = 0;
+                    _grokNextAt = 0;
+                    _grokRefused = null;
+                    _grokRefusedAt = 0;
+                    _grokFailures = 0;
+                    _grokOffline = 0;
+                    if (_claudeAwaitingToken || _claude is null || _claude.Error is not null)
                     {
-                        var latest = await CodexBar.ReadAsync(path, ct);
-                        _external = CodexBar.Merge(_external, latest, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                        _claudeNextAt = 0;
+                        _claudeRefused = null;
+                        _claudeRefusedAt = 0;
+                        _claudeBypassShared = true;
                     }
-                    // Keep the usual 3-minute interval even when Cursor fails persistently under launchd (avoids hammering Claude's rate-limited usage endpoint).
-                    _nextCodexBar = Environment.TickCount64 + 180_000;
+                    OnAntigravityManualRefresh(Environment.TickCount64);
                 }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
-                catch (Exception ex)
+                if (Environment.TickCount64 >= _nextCodexBar)
                 {
-                    log.LogDebug("CodexBar: {Message}", ex.Message);
-                    // Do not wipe last-good limits — only mark an error when there is nothing to show.
-                    _external = _external.Select(p => p.Limits.Count > 0 ? p : p with { Error = "CodexBar refresh failed" }).ToList();
-                    _nextCodexBar = Environment.TickCount64 + 60_000;
+                    var path = ToolProcess.Find("codexbar");
+                    try
+                    {
+                        if (path is null)
+                            _external = _external.Select(p => p with { Error = "CodexBar is not installed" }).ToList();
+                        else
+                        {
+                            var latest = await CodexBar.ReadAsync(path, ct);
+                            _external = CodexBar.Merge(_external, latest, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                        }
+                        // Keep the usual 3-minute interval even when Cursor fails persistently under launchd (avoids hammering Claude's rate-limited usage endpoint).
+                        _nextCodexBar = Environment.TickCount64 + 180_000;
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+                    catch (Exception ex)
+                    {
+                        log.LogDebug("CodexBar: {Message}", ex.Message);
+                        // Do not wipe last-good limits — only mark an error when there is nothing to show.
+                        _external = _external.Select(p => p.Limits.Count > 0 ? p : p with { Error = "CodexBar refresh failed" }).ToList();
+                        _nextCodexBar = Environment.TickCount64 + 60_000;
+                    }
                 }
-            }
-            CodexTick();
+                CodexTick();
 
-            if (!IsAntigravityEnabled())
-            {
-                ResetAntigravityState();
-            }
-            else if (Environment.TickCount64 >= _nextAntigravity)
-            {
+                if (!IsAntigravityEnabled())
+                {
+                    ResetAntigravityState();
+                }
+                else if (Environment.TickCount64 >= _nextAntigravity)
+                {
+                    try
+                    {
+                        var ok = await RefreshAntigravity(ct);
+                        _nextAntigravity = Environment.TickCount64 + (ok ? 60_000 : 30_000);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+                    catch (Exception ex)
+                    {
+                        log.LogWarning("antigravity quota: {Msg}", ex.Message); // never end the loop for Claude, Codex, Grok and Ollama
+                        _nextAntigravity = Environment.TickCount64 + 30_000;
+                    }
+                }
+
                 try
                 {
-                    var ok = await RefreshAntigravity(ct);
-                    _nextAntigravity = Environment.TickCount64 + (ok ? 60_000 : 30_000);
+                    await ClaudeTickAsync(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct);
+                    await ExtraClaudeTickAsync(config?.Get().Claude.ExtraCredentialDirs ?? [], DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
-                catch (Exception ex)
-                {
-                    log.LogWarning("antigravity quota: {Msg}", ex.Message); // never end the loop for Claude, Codex, Grok and Ollama
-                    _nextAntigravity = Environment.TickCount64 + 30_000;
-                }
+                catch (Exception ex) { log.LogWarning("claude quota: {Msg}", ex.Message); } // never end the loop for Codex, Antigravity, Grok and Ollama
+                try { await GrokTickAsync(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+                catch (Exception ex) { log.LogWarning("grok quota: {Msg}", ex.Message); }
+                try { await OllamaTickAsync(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+                catch (Exception ex) { log.LogWarning("ollama quota: {Msg}", ex.Message); }
+                try { await VibeTickAsync(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+                catch (Exception ex) { log.LogWarning("vibe quota: {Msg}", ex.Message); }
+                SignalPassComplete(wakes);
+                // Zero when the CodexBar deadline has already passed (do not sleep another 15 s); otherwise min(15 s, remaining).
+                var untilCodex = Math.Max(0L, _nextCodexBar - Environment.TickCount64);
+                var wait = TimeSpan.FromMilliseconds(Math.Min(15_000L, untilCodex));
+                await Wake.Delay(wait, ct, wake);
             }
-
-            try
+        }
+        finally
+        {
+            lock (_passLock)
             {
-                await ClaudeTickAsync(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct);
-                await ExtraClaudeTickAsync(config?.Get().Claude.ExtraCredentialDirs ?? [], DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct);
+                _loopRunning = false;
+                var prev = _passWaiter;
+                _passWaiter = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                prev.TrySetResult();
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
-            catch (Exception ex) { log.LogWarning("claude quota: {Msg}", ex.Message); } // never end the loop for Codex, Antigravity, Grok and Ollama
-            try { await GrokTickAsync(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct); }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
-            catch (Exception ex) { log.LogWarning("grok quota: {Msg}", ex.Message); }
-            try { await OllamaTickAsync(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct); }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
-            catch (Exception ex) { log.LogWarning("ollama quota: {Msg}", ex.Message); }
-            try { await VibeTickAsync(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct); }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
-            catch (Exception ex) { log.LogWarning("vibe quota: {Msg}", ex.Message); }
-            // Zero when the CodexBar deadline has already passed (do not sleep another 30 s); otherwise min(30 s, remaining).
-            var untilCodex = Math.Max(0L, _nextCodexBar - Environment.TickCount64);
-            var wait = TimeSpan.FromMilliseconds(Math.Min(30_000L, untilCodex));
-            await Wake.Delay(wait, ct, wake);
         }
     }
 
@@ -578,6 +647,9 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
     private long _claudeCredsReadAt;
     private int _claudeUnreadable;      // sign-in files in a row that were not valid JSON
     private string? _keychainState;     // what the Keychain item held last time, so the log says it once (#994)
+    private string? _claudeCredsStamp;  // mtime:size stamp of CredentialsPath so new sign-ins bypass wait windows
+    private string? _claudeLastPrint;   // fingerprint of the last valid non-empty Claude token
+    private bool _claudeBypassShared;   // consumed once after a manual refresh while awaiting/errored
 
     /// <summary>The shared schedule: when the next request may go out, and the message to show until then.</summary>
     /// <param name="Refused">Fingerprint (a hash prefix, not the token) of the token Anthropic refused, and when.</param>
@@ -598,10 +670,21 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
         // expired or refused token (on macOS each read starts the `security` tool).
         // The schedule is wall-clock time, shared with other agents through a file. A clock set back (an NTP correction,
         // a resumed VM) would otherwise hold it up for as long as it moved: no wait is longer than ClaudeMaxWaitMs.
+        var credsStamp = FileStamp(CredentialsPath);
+        if (_claudeCredsStamp is not null && credsStamp != _claudeCredsStamp)
+        {
+            _claudeNextAt = 0;
+            _claudeCredsReadAt = 0;
+            _claudeRefused = null;
+            _claudeRefusedAt = 0;
+        }
+        _claudeCredsStamp = credsStamp;
         if (_claudeNextAt - nowMs > ClaudeMaxWaitMs) _claudeNextAt = nowMs + ClaudeMaxWaitMs;
         if (_claudeCredsReadAt > nowMs) _claudeCredsReadAt = 0;
         if (_claudeAwaitingToken ? nowMs - _claudeCredsReadAt < ClaudeTokenRecheckMs : nowMs < _claudeNextAt) return;
         _claudeCredsReadAt = nowMs;
+        var bypassShared = _claudeBypassShared;
+        _claudeBypassShared = false;
         var clock = System.Diagnostics.Stopwatch.StartNew(); // the reads below (the Keychain, the shared files) take time too
 
         // Claude Code may be rewriting the file right now: try again on the next pass
@@ -693,8 +776,22 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
             return;
         }
 
+        var tokenChanged = !string.IsNullOrEmpty(print) && _claudeLastPrint is not null && print != _claudeLastPrint;
+        if (!string.IsNullOrEmpty(print))
+        {
+            if (tokenChanged)
+            {
+                _claudeNextAt = 0;
+                _claudeCredsReadAt = 0;
+                _claudeRefused = null;
+                _claudeRefusedAt = 0;
+                _claudeFailures = 0;
+            }
+            _claudeLastPrint = print;
+        }
+
         if (nowMs < _claudeNextAt) return;
-        if (AdoptShared(plan, print, nowMs) || nowMs < _claudeNextAt) return;
+        if (AdoptShared(plan, print, nowMs, bypassShared || tokenChanged) || nowMs < _claudeNextAt) return;
 
         var (result, retryAfter) = await FetchClaude(plan, token, nowMs, ct);
         var answeredMs = nowMs + clock.ElapsedMilliseconds;
@@ -862,11 +959,11 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
     /// and the time the next request may go out.
     /// </summary>
     /// <returns>True when the token was refused before (by another agent, or before a restart): don't send it.</returns>
-    private bool AdoptShared(string plan, string print, long nowMs)
+    private bool AdoptShared(string plan, string print, long nowMs, bool bypassWait = false)
     {
-        if (ReadClaudeCache(nowMs) is { UpdatedAt: { } at } cached && at > (_claude?.UpdatedAt ?? 0) && at <= nowMs)
+        if (!bypassWait && ReadClaudeCache(nowMs) is { UpdatedAt: { } at } cached && at > (_claude?.UpdatedAt ?? 0) && at <= nowMs)
             _claude = cached with { Plan = plan };
-        if (_claude?.UpdatedAt is { } updated && updated <= nowMs && nowMs - updated < ClaudeHealthyMs)
+        if (!bypassWait && _claude?.UpdatedAt is { } updated && updated <= nowMs && nowMs - updated < ClaudeHealthyMs)
             _claudeNextAt = Math.Max(_claudeNextAt, updated + ClaudeHealthyMs);
 
         var shared = ReadClaudeSchedule();
@@ -876,6 +973,8 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
             _claude = Keep(plan, RefusedMessage);
             return true;
         }
+        // A token change or manual error-recovery refresh must not be held back by an earlier token's schedule.
+        if (bypassWait) return false;
         // A schedule further ahead than any wait was written before the clock was set back: it no longer applies. One
         // that ran out recently still carries the failure count, so a restart doesn't reset the back-off.
         if (shared is null || shared.NextAt - nowMs > ClaudeMaxWaitMs || nowMs - shared.NextAt > ClaudeMaxWaitMs) return false;

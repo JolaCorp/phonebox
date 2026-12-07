@@ -1,4 +1,4 @@
-import { $, API, D, LEVEL_COLOR, alarmWake, isWorkBuddyApproval, approvals, lightOf, phoneMediaArt, phoneMediaControl, phoneAudio, phoneMute, phoneVolume, setMediaChoice, swapOn, swapPhone, LOCALE, mediaHtml, METRICS, PANEL_HEADERS, PREVIEW, Q_STYLE, S_ORDER, agentClock, ago, api, bridge, averageColor, buildLayout, buzz, cfg, chime, cfgVersion, chart, whiteChartDash, color, cssVar, currentProcessesSort, emit, fillIcon, fmtClock, clockPeriod, fmtDur, fmtHM, fmtMem, fmtReset, fmtTime, fmtValue, gotoProcesses, gpuMem, gpusOf, h, en, haptic, hasProcessesPage, hist, hour12, icon, keyButton, setKeyFace, labelled, levelOf, media, mediaPosMs, metricText, online, openSheet, paceInfo, pad, prRow, pushView, quotaProviders, quotaWanted, r1, swapGb, registerProcessesSorter, renderStatus, ringSvg, setArtColor, configMark, configReadSince, localWriteStored, setMediaState, setVolDragging, shortDur, shortGpu, store, t, tick, toast, volDragging, wxBlock, wxDeg, wxIcon, emo, rich, tp, tpv, quotaText, providersFor, pages, curPage, gotoPageRef } from '../main.js';
+import { $, API, D, LEVEL_COLOR, alarmWake, isWorkBuddyApproval, approvals, lightOf, phoneMediaArt, phoneMediaControl, phoneAudio, phoneMute, phoneVolume, setMediaChoice, swapOn, swapPhone, LOCALE, mediaHtml, METRICS, PANEL_HEADERS, PREVIEW, Q_STYLE, S_ORDER, agentClock, ago, api, bridge, averageColor, buildLayout, buzz, cfg, chime, cfgVersion, chart, whiteChartDash, color, cssVar, currentProcessesSort, emit, fillIcon, fmtClock, clockPeriod, fmtDur, fmtHM, fmtMem, fmtReset, fmtTime, fmtValue, gotoProcesses, gpuMem, gpusOf, h, en, haptic, hasProcessesPage, hist, hour12, icon, keyButton, setKeyFace, labelled, levelOf, media, mediaPosMs, metricText, online, openSheet, paceInfo, pad, prRow, pushView, quotaProviders, quotaWanted, refreshQuotas, r1, swapGb, registerProcessesSorter, renderStatus, ringSvg, setArtColor, configMark, configReadSince, localWriteStored, setMediaState, setVolDragging, shortDur, shortGpu, store, t, tick, toast, volDragging, wxBlock, wxDeg, wxIcon, emo, rich, tp, tpv, quotaText, providersFor, pages, curPage, gotoPageRef } from '../main.js';
 import { W } from '../registry.js';
 import { weekStartDay } from './time.js';
 import { invalidateDeckState } from './controls.js';
@@ -733,6 +733,9 @@ W.quotas = {
     let last = 0;
     let offset = 0;
     let lastRotate = Date.now();
+    let refreshing = false;
+    let tapTimer = 0;
+    let lastTap = 0;
 
     const isRotateEnabled = () => {
       if (o.rotate !== undefined && o.rotate !== null) return !!o.rotate;
@@ -787,11 +790,12 @@ W.quotas = {
       const days = ov.windowDays || 30;
       const age = ov.updatedAt ? Math.max(0, Date.now() - ov.updatedAt) : null;
       const updStr = age != null ? `checked ${age < 60_000 ? 'just now' : fmtDur(age) + ' ago'}` : '';
+      const updText = refreshing ? tp('Refreshing…') : updStr;
       card.appendChild(h('div', 'q-head',
         h('span', 'q-logo', emo('📊')),
         h('span', 'q-name', tp('Overview')),
         h('span', 'q-plan', tpv('{n}-day spend', { n: days })),
-        updStr ? h('span', 'q-upd', updStr) : null
+        updText ? h('span', 'q-upd', updText) : null
       ));
       const summary = h('div', 'q-ov-hero',
         h('div', 'q-ov-stat', h('span', 'q-ov-lbl', tp('Estimated spend')), h('strong', 'q-ov-val', fmtCurrency(ov.totalCost, ov.currencyCode))),
@@ -845,8 +849,9 @@ W.quotas = {
         const card = h('div', 'q-card' + (p.limits.length >= 4 ? ' q-card-compact' : ''));
         card.style.setProperty('--q', document.body.dataset.theme === 'white' ? st.light || 'var(--muted)' : st.color);
         card.style.flex = needsPaging && ps === 2 ? '1 1 0' : String(Math.max(1, p.limits.length) + 0.3);
+        const updText = refreshing ? tp('Refreshing…') : (p.updatedAt ? fmtDur(Date.now() - p.updatedAt) + ' ago' : '');
         card.appendChild(h('div', 'q-head', h('span', 'q-logo', st.logo), h('span', 'q-name', p.name), h('span', 'q-plan', p.id === 'ollama' ? quotaText(p.plan) : p.plan),
-          p.updatedAt ? h('span', 'q-upd', fmtDur(Date.now() - p.updatedAt) + ' ago') : null));
+          updText ? h('span', 'q-upd', updText) : null));
         const compact = p.limits.length >= 4;
         const rings = h('div', 'q-rings' + (compact ? ' q-rings-grid' : ''));
         for (const l of p.limits) {
@@ -887,6 +892,9 @@ W.quotas = {
           const dot = h('span', 'q-dot' + (i === offset ? ' active' : ''));
           dot.onclick = (e) => {
             e.stopPropagation();
+            clearTimeout(tapTimer);
+            tapTimer = 0;
+            lastTap = 0;
             offset = i;
             lastRotate = Date.now();
             render();
@@ -899,14 +907,34 @@ W.quotas = {
     };
 
     grid.onclick = () => {
-      const ps = getPageSize();
-      const list = getItems();
-      if (ps > 0 && list.length > ps) {
-        offset = (offset + 1) % list.length;
-        lastRotate = Date.now();
-        render();
+      const now = Date.now();
+      if (now - lastTap <= 320) {
+        clearTimeout(tapTimer);
+        tapTimer = 0;
+        lastTap = 0;
         haptic();
+        if (refreshing) return;
+        refreshing = true;
+        render();
+        refreshQuotas().finally(() => {
+          refreshing = false;
+          render();
+        });
+        return;
       }
+      lastTap = now;
+      clearTimeout(tapTimer);
+      tapTimer = setTimeout(() => {
+        tapTimer = 0;
+        const ps = getPageSize();
+        const list = getItems();
+        if (ps > 0 && list.length > ps) {
+          offset = (offset + 1) % list.length;
+          lastRotate = Date.now();
+          render();
+          haptic();
+        }
+      }, 280);
     };
 
     /**

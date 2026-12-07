@@ -933,6 +933,7 @@ public class LanTests
     [InlineData("/api/lyrics", true)]
     [InlineData("/api/lyrics/search", false)]
     [InlineData("/api/llamaswap", true)]
+    [InlineData("/api/quotas/refresh", true)]
     [InlineData("/api/push/temperature", true)]
     [InlineData("/api/settings", false)]
     [InlineData("/api/pair", false)]

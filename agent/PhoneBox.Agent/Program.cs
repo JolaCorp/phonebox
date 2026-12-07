@@ -1517,6 +1517,11 @@ app.MapPost("/api/volume", (int? level, string? op, AudioControl audio) =>
 });
 
 app.MapGet("/api/quotas", (QuotaMonitor q) => Results.Json(new { providers = q.Snapshot(), overview = q.Overview() }));
+app.MapPost("/api/quotas/refresh", async (QuotaMonitor q, CancellationToken ct) =>
+{
+    await q.RefreshNowAsync(ct);
+    return Results.Json(new { ok = true, providers = q.Snapshot(), overview = q.Overview() });
+});
 app.MapGet("/api/llamaswap", (LlamaSwapMonitor m) =>
 {
     // the snapshot is taken on the refresh timer, but the in-flight list and its elapsed times come straight from

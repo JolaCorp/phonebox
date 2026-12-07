@@ -402,6 +402,209 @@ public sealed class GrokQuotaTests : IDisposable
         Assert.Equal("CodexBar: not signed in", QuotaMonitor.GrokSelect(errorReading, failed, now)!.Error);
     }
 
+    [Fact]
+    public void UnifiedCliSessionIsSelectedAfterSuperGrokAndLegacyEntries()
+    {
+        var cursorOnly = """{"cursor::session":{"key":"cli-bearer","expires_at":"2026-12-01T00:00:00Z","auth_mode":"oidc"}}""";
+        var unified = GrokQuota.ReadAuth(cursorOnly, Now);
+        Assert.Equal(GrokQuota.AuthKind.UnifiedCli, unified.Kind);
+        Assert.Equal("cli-bearer", unified.SignIn!.Token);
+        Assert.Equal("Grok", unified.SignIn.PlanFallback);
+
+        var both = """
+            {
+              "cursor::session": {"key":"cli-bearer","expires_at":"2026-12-01T00:00:00Z"},
+              "https://accounts.x.ai/sign-in": {"key":"legacy-bearer","expires_at":"2026-12-01T00:00:00Z","auth_mode":"oidc"}
+            }
+            """;
+        var ready = GrokQuota.ReadAuth(both, Now);
+        Assert.Equal(GrokQuota.AuthKind.Ready, ready.Kind);
+        Assert.Equal("legacy-bearer", ready.SignIn!.Token);
+
+        Assert.Equal(GrokQuota.AuthKind.Expired, GrokQuota.ReadAuth(
+            """{"cursor::session":{"key":"cli-bearer","expires_at":"2020-01-01T00:00:00Z"}}""", Now).Kind);
+        Assert.Equal(GrokQuota.AuthKind.None, GrokQuota.ReadAuth(
+            """{"cursor::session":{"key":"xai-management","expires_at":"2026-12-01T00:00:00Z"}}""", Now).Kind);
+        Assert.Equal(GrokQuota.AuthKind.None, GrokQuota.ReadAuth(
+            """{"cursor::session":{"key":"Cookie: sso=abc","expires_at":"2026-12-01T00:00:00Z"}}""", Now).Kind);
+    }
+
+    [Fact]
+    public void GrokCliCandidatesIncludeCustomHomeLocalAndHomebrewLocations()
+    {
+        var unix = GrokQuota.GrokCliCandidates(windows: false, "/Users/test", "/custom/grok").ToArray();
+        Assert.Equal([
+            "/custom/grok/bin/grok",
+            "/Users/test/.local/bin/grok",
+            "/Users/test/.grok/bin/grok",
+            "/opt/homebrew/bin/grok",
+            "/usr/local/bin/grok",
+        ], unix);
+
+        var win = GrokQuota.GrokCliCandidates(windows: true, @"C:\Users\test", null).ToArray();
+        Assert.Equal([
+            Path.Combine(@"C:\Users\test", ".local", "bin", "grok.exe"),
+            Path.Combine(@"C:\Users\test", ".grok", "bin", "grok.exe"),
+        ], win);
+    }
+
+    [Fact]
+    public void ParseCliUsageReadsPlanPeriodPercentResetAndPayAsYouGo()
+    {
+        var reading = GrokQuota.ParseCliUsage("""
+            {
+              "status": "ok",
+              "plan": "Ultra",
+              "period": "weekly",
+              "usedPercent": 24.319884466107048,
+              "resetsAt": "2026-12-08T14:39:59Z",
+              "payAsYouGo": { "mode": "limited", "usedCents": 0, "limitCents": 5000 },
+              "partialFailure": null
+            }
+            """, Now);
+        Assert.NotNull(reading);
+        Assert.Equal(24.3, reading.Value.Percent);
+        Assert.Equal("Weekly", reading.Value.Label);
+        Assert.Equal(7 * 86400L, reading.Value.WindowSec);
+        Assert.Equal(At("2026-12-08T14:39:59Z"), reading.Value.ResetsAt);
+        Assert.Equal("Ultra", reading.Value.Tier);
+        Assert.Equal("Pay-as-you-go $0.00 / $50.00", reading.Value.Extra);
+        Assert.True(reading.Value.HasPrepaid);
+
+        var fiveHour = GrokQuota.ParseCliUsage("""{"status":"ok","period":"5h","usedPercent":120}""", Now);
+        Assert.Equal(100, fiveHour!.Value.Percent);
+        Assert.Equal("5-hour", fiveHour.Value.Label);
+        Assert.Equal(5 * 3600L, fiveHour.Value.WindowSec);
+
+        var paygOnly = GrokQuota.ParseCliUsage("""{"status":"ok","payAsYouGo":{"usedCents":125}}""", Now);
+        Assert.Null(paygOnly!.Value.Percent);
+        Assert.Equal("Pay-as-you-go $1.25", paygOnly.Value.Extra);
+        Assert.True(paygOnly.Value.HasPrepaid);
+
+        Assert.Null(GrokQuota.ParseCliUsage("""{"status":"error","usedPercent":10}""", Now));
+        Assert.Null(GrokQuota.ParseCliUsage("""{"status":"ok"}""", Now));
+    }
+
+    [Fact]
+    public async Task UnifiedCliPublishesQuotaWithoutHttpAndPicksUpNewAuthFileImmediately()
+    {
+        var http = new Script { Reply = _ => throw new InvalidOperationException("Unified CLI must not call HTTP billing") };
+        var log = new ListLog();
+        var cliRuns = 0;
+        var agent = new QuotaMonitor(log)
+        {
+            GrokAuthPath = Path.Combine(_root, "auth.json"),
+            HttpHandler = http,
+            FindGrokCli = () => "/fake/grok",
+            RunGrokUsageCli = (_, _) =>
+            {
+                cliRuns++;
+                return Task.FromResult(new ToolProcess.Result(0,
+                    """{"status":"ok","plan":"Ultra","period":"weekly","usedPercent":95.44,"resetsAt":"2026-12-08T14:39:59Z","payAsYouGo":{"usedCents":0,"limitCents":5000}}""",
+                    ""));
+            },
+        };
+
+        // Initial pass before sign-in sets healthy retry wait (3 minutes) and omits the card.
+        await agent.GrokTickAsync(Now, default);
+        Assert.DoesNotContain(agent.Snapshot(Now), p => p.Id == "grok");
+        Assert.Equal(0, cliRuns);
+
+        // User runs `grok login` 5 seconds later: FileStamp detects the new auth.json immediately.
+        WriteAuth("""{"cursor::session":{"key":"cli-secret-token","expires_at":"2026-12-01T00:00:00Z"}}""");
+        await agent.GrokTickAsync(Now + 5_000, default);
+        Assert.Equal(1, cliRuns);
+        Assert.Empty(http.Urls);
+        var grok = Assert.Single(agent.Snapshot(Now + 5_000), p => p.Id == "grok");
+        Assert.Equal("Ultra", grok.Plan);
+        Assert.Equal("Pay-as-you-go $0.00 / $50.00", grok.Extra);
+        Assert.Null(grok.Error);
+        var limit = Assert.Single(grok.Limits);
+        Assert.Equal("Weekly", limit.Label);
+        Assert.Equal(95.4, limit.Percent);
+        Assert.Equal("critical", limit.Severity);
+
+        // Inside healthy interval with unchanged auth.json, CLI is not re-run.
+        await agent.GrokTickAsync(Now + 60_000, default);
+        Assert.Equal(1, cliRuns);
+        var published = JsonSerializer.Serialize(agent.Snapshot(Now + 60_000), ConfigStore.WriteOpts);
+        Assert.DoesNotContain("cli-secret-token", published, StringComparison.Ordinal);
+        Assert.DoesNotContain(log.Lines, l => l.Contains("cli-secret-token", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(1, "", "Error: Not logged in (token=raw-secret)", "did not accept")]
+    [InlineData(1, "", "HTTP 429 too many requests token=raw-secret", "limiting")]
+    [InlineData(1, "", "ECONNREFUSED upstream token=raw-secret", "Could not reach Grok")]
+    [InlineData(2, "raw-secret stdout", "unexpected crash token=raw-secret", "exit 2")]
+    public async Task UnifiedCliErrorsAreClassifiedWithoutLeakingOutput(int exitCode, string stdout, string stderr, string expectedFragment)
+    {
+        WriteAuth("""{"cursor::session":{"key":"cli-secret","expires_at":"2026-12-01T00:00:00Z"}}""");
+        var http = new Script();
+        var log = new ListLog();
+        var agent = new QuotaMonitor(log)
+        {
+            GrokAuthPath = Path.Combine(_root, "auth.json"),
+            HttpHandler = http,
+            FindGrokCli = () => "/fake/grok",
+            RunGrokUsageCli = (_, _) => Task.FromResult(new ToolProcess.Result(exitCode, stdout, stderr)),
+        };
+
+        await agent.GrokTickAsync(Now, default);
+        var grok = Assert.Single(agent.Snapshot(Now), p => p.Id == "grok");
+        Assert.Contains(expectedFragment, grok.Error, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("raw-secret", grok.Error ?? "", StringComparison.Ordinal);
+        Assert.DoesNotContain(log.Lines, l => l.Contains("raw-secret", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task AuthFileChangeClearsUnifiedCliRefusalAndTimeoutMapsToOffline()
+    {
+        WriteAuth("""{"cursor::session":{"key":"cli-secret-1","expires_at":"2026-12-01T00:00:00Z"}}""");
+        var log = new ListLog();
+        var failMode = "refused";
+        var calls = 0;
+        var agent = new QuotaMonitor(log)
+        {
+            GrokAuthPath = Path.Combine(_root, "auth.json"),
+            HttpHandler = new Script(),
+            FindGrokCli = () => "/fake/grok",
+            RunGrokUsageCli = (_, _) =>
+            {
+                calls++;
+                return failMode switch
+                {
+                    "refused" => Task.FromResult(new ToolProcess.Result(1, "", "unauthorized")),
+                    "timeout" => throw new TimeoutException("cli timed out"),
+                    _ => Task.FromResult(new ToolProcess.Result(0, """{"status":"ok","plan":"Grok","period":"daily","usedPercent":82}""", "")),
+                };
+            },
+        };
+
+        await agent.GrokTickAsync(Now, default);
+        Assert.Equal(1, calls);
+        Assert.Contains("did not accept", Assert.Single(agent.Snapshot(Now), p => p.Id == "grok").Error, StringComparison.Ordinal);
+
+        // Unchanged auth.json stays refused.
+        await agent.GrokTickAsync(Now + 30_000, default);
+        Assert.Equal(1, calls);
+
+        // Writing a new auth.json (longer payload) clears the refusal immediately.
+        failMode = "timeout";
+        WriteAuth("""{"cursor::session":{"key":"cli-secret-2-updated","expires_at":"2026-12-01T00:00:00Z"}}""");
+        await agent.GrokTickAsync(Now + 40_000, default);
+        Assert.Equal(2, calls);
+        Assert.Contains("timed out", Assert.Single(agent.Snapshot(Now + 40_000), p => p.Id == "grok").Error, StringComparison.Ordinal);
+
+        // Timeout maps to offline retry (30 s), then recovers cleanly.
+        failMode = "ok";
+        await agent.GrokTickAsync(Now + 70_000, default);
+        Assert.Equal(3, calls);
+        var ok = Assert.Single(agent.Snapshot(Now + 70_000), p => p.Id == "grok");
+        Assert.Null(ok.Error);
+        Assert.Equal("warning", Assert.Single(ok.Limits).Severity);
+    }
+
     private sealed class ListLog : ILogger<QuotaMonitor>
     {
         public List<string> Lines { get; } = [];
