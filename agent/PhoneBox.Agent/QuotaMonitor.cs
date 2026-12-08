@@ -42,7 +42,7 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
     private static readonly string Home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     // IPv4 first: on networks where IPv6 is advertised but not routable, the default connect fails with
     // "Socket is not connected" instead of falling back, which breaks the quota checks.
-    private HttpClient? _httpClient;
+    private volatile HttpClient? _httpClient;
     private readonly Lock _httpClientLock = new();
     private HttpClient Http
     {
@@ -266,6 +266,11 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
     private TaskCompletionSource _passWaiter = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private long _completedWake;
     private bool _loopRunning;
+    private bool _passActive;
+    private bool _passIsManual;
+    private long _passTargetWake;
+    private long _pendingManualWake;
+    internal static readonly TimeSpan RefreshWaitBudget = TimeSpan.FromMilliseconds(9_500);
     private volatile IReadOnlyList<QuotaProvider> _external = [];
     private volatile QuotaOverview? _overview;
 
@@ -512,15 +517,29 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
         WriteShared(ClaudeCachePath, JsonSerializer.Serialize(reading, ConfigStore.WriteOpts));
 
     /// <summary>
-    /// Wakes the usage loop and waits (up to 10 s while running) for a fresh pass so manual quota refreshes see
-    /// newly written CLI sign-ins immediately.
+    /// Wakes the usage loop and waits (up to <see cref="RefreshWaitBudget"/> while running) for a fresh pass so manual
+    /// quota refreshes see newly written CLI sign-ins immediately without queuing duplicate passes.
     /// </summary>
-    internal async Task RefreshNowAsync(CancellationToken ct)
+    internal Task RefreshNowAsync(CancellationToken ct) => RefreshNowAsync(RefreshWaitBudget, ct);
+
+    internal async Task RefreshNowAsync(TimeSpan waitBudget, CancellationToken ct)
     {
-        Wake.Now();
-        var targetWake = Wake.Count;
+        long targetWake;
+        lock (_passLock)
+        {
+            if (_loopRunning && (_passActive && _passIsManual || _pendingManualWake > _completedWake))
+            {
+                targetWake = Math.Max(_passTargetWake, _pendingManualWake);
+            }
+            else
+            {
+                Wake.Now();
+                targetWake = Wake.Count;
+                if (_loopRunning) _pendingManualWake = targetWake;
+            }
+        }
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        budget.CancelAfter(TimeSpan.FromSeconds(10));
+        budget.CancelAfter(waitBudget);
         try
         {
             while (true)
@@ -542,6 +561,8 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
     {
         lock (_passLock)
         {
+            _passActive = false;
+            _passIsManual = false;
             if (completedWake > _completedWake) _completedWake = completedWake;
             var prev = _passWaiter;
             _passWaiter = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -549,7 +570,24 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
         }
     }
 
-    private async Task RunUsageLoopAsync(CancellationToken ct)
+    internal Task RunUsageLoopForTestAsync(CancellationToken ct,
+        Func<CancellationToken, Task>? refreshCodexBar = null,
+        Func<CancellationToken, Task<bool>>? refreshAntigravity = null,
+        Func<long, CancellationToken, Task>? refreshClaude = null,
+        Func<long, CancellationToken, Task>? refreshGrok = null,
+        Func<long, CancellationToken, Task>? refreshOllama = null,
+        Func<long, CancellationToken, Task>? refreshVibe = null) =>
+        RunUsageLoopCoreAsync(ct, refreshCodexBar, refreshAntigravity, refreshClaude, refreshGrok, refreshOllama, refreshVibe);
+
+    private Task RunUsageLoopAsync(CancellationToken ct) => RunUsageLoopCoreAsync(ct);
+
+    private async Task RunUsageLoopCoreAsync(CancellationToken ct,
+        Func<CancellationToken, Task>? refreshCodexBar = null,
+        Func<CancellationToken, Task<bool>>? refreshAntigravity = null,
+        Func<long, CancellationToken, Task>? refreshClaude = null,
+        Func<long, CancellationToken, Task>? refreshGrok = null,
+        Func<long, CancellationToken, Task>? refreshOllama = null,
+        Func<long, CancellationToken, Task>? refreshVibe = null)
     {
         LoadClaudeCache(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         var wakes = Wake.Count;
@@ -560,10 +598,13 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
             {
                 // Capture before the poll so a /api/refresh during CodexBar/Claude work still ends the wait below.
                 var wake = Wake.Pending;
+                var isManualWake = false;
                 // /api/refresh or /api/quotas/refresh (Wake.Now) must re-poll right away; otherwise a fresh sign-in waits for retry.
                 if (Wake.Count != wakes)
                 {
+                    isManualWake = true;
                     wakes = Wake.Count;
+                    var refreshNowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                     _nextCodexBar = 0;
                     _claudeCredsReadAt = 0;
                     _grokNextAt = 0;
@@ -578,16 +619,24 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
                         _claudeRefusedAt = 0;
                         _claudeBypassShared = true;
                     }
-                    OnAntigravityManualRefresh(Environment.TickCount64);
+                    OnAntigravityManualRefresh(refreshNowMs);
+                }
+                lock (_passLock)
+                {
+                    _passActive = true;
+                    _passIsManual = isManualWake;
+                    _passTargetWake = wakes;
                 }
                 try
                 {
-                    await RunUsagePassAsync(ct);
+                    await RunUsagePassAsync(ct, refreshCodexBar, refreshAntigravity, refreshClaude, refreshGrok, refreshOllama, refreshVibe);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
                 SignalPassComplete(wakes);
                 // Zero when the CodexBar deadline has already passed (do not sleep another 15 s); otherwise min(15 s, remaining).
-                var untilCodex = Math.Max(0L, _nextCodexBar - Environment.TickCount64);
+                var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                if (_nextCodexBar - nowMs > 180_000) _nextCodexBar = nowMs + 180_000;
+                var untilCodex = Math.Max(0L, _nextCodexBar - nowMs);
                 var wait = TimeSpan.FromMilliseconds(Math.Min(15_000L, untilCodex));
                 await Wake.Delay(wait, ct, wake);
             }
@@ -597,6 +646,8 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
             lock (_passLock)
             {
                 _loopRunning = false;
+                _passActive = false;
+                _passIsManual = false;
                 var prev = _passWaiter;
                 _passWaiter = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 prev.TrySetResult();
@@ -628,7 +679,9 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
 
         async Task RunCodexBarPassAsync()
         {
-            if (Environment.TickCount64 < _nextCodexBar) return;
+            var startNow = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (_nextCodexBar - startNow > 180_000) _nextCodexBar = startNow + 180_000;
+            if (startNow < _nextCodexBar) return;
             try
             {
                 if (refreshCodexBar is not null)
@@ -645,7 +698,7 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
                     }
                 }
                 // Keep the usual 3-minute interval even when Cursor fails persistently under launchd (avoids hammering Claude's rate-limited usage endpoint).
-                _nextCodexBar = Environment.TickCount64 + 180_000;
+                _nextCodexBar = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 180_000;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
@@ -653,7 +706,7 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
                 log.LogDebug("CodexBar: {Message}", ex.Message);
                 // Do not wipe last-good limits — only mark an error when there is nothing to show.
                 _external = _external.Select(p => p.Limits.Count > 0 ? p : p with { Error = "CodexBar refresh failed" }).ToList();
-                _nextCodexBar = Environment.TickCount64 + 60_000;
+                _nextCodexBar = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 60_000;
             }
         }
 
@@ -664,17 +717,19 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
                 ResetAntigravityState();
                 return;
             }
-            if (Environment.TickCount64 < _nextAntigravity) return;
+            var startNow = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (_nextAntigravity - startNow > 60_000) _nextAntigravity = startNow + 60_000;
+            if (startNow < _nextAntigravity) return;
             try
             {
                 var ok = await (refreshAntigravity is not null ? refreshAntigravity(ct) : RefreshAntigravity(ct));
-                _nextAntigravity = Environment.TickCount64 + (ok ? 60_000 : 30_000);
+                _nextAntigravity = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + (ok ? 60_000 : 30_000);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
                 log.LogWarning("antigravity quota: {Msg}", ex.Message); // never end the loop for Claude, Codex, Grok and Ollama
-                _nextAntigravity = Environment.TickCount64 + 30_000;
+                _nextAntigravity = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 30_000;
             }
         }
 

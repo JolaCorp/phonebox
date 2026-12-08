@@ -337,6 +337,7 @@ public sealed class FeedHttpTests
     }
 }
 
+[Collection("Quota wake")]
 public sealed class FeedMonitorTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "phonebox-feeds-" + Guid.NewGuid().ToString("N"));

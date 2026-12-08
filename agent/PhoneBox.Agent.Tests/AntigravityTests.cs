@@ -1241,6 +1241,92 @@ public sealed class AntigravityTests
             _ => Task.FromResult<bool?>(true)));
         Assert.Equal(1, cliCalls);
     }
+
+    [Fact]
+    public async Task BackwardClockJumpClampsAntigravityRetryAnchorInRefreshAndManualRefresh()
+    {
+        var monitor = new QuotaMonitor(NullLogger<QuotaMonitor>.Instance);
+        var cliCalls = 0;
+        long now = 500_000;
+        Task<QuotaMonitor.AntigravityCliRead> ReadUnavailable(string cli, CancellationToken ct)
+        {
+            cliCalls++;
+            return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.Unavailable, null));
+        }
+        QuotaProvider Sample() => new("antigravity", "Antigravity", "Pro",
+            [new QuotaLimit("Weekly", 14.2, null, 604800, "normal")], null, now, null);
+
+        // Initial signed-in transient failure records _antigravityCliFailedAt = 500_000 (60 s retry window).
+        Assert.False(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            ReadUnavailable,
+            () => now,
+            CancellationToken.None,
+            _ => Task.FromResult<bool?>(true)));
+        Assert.Equal(1, cliCalls);
+
+        // Clock jumps backward (e.g., NTP correction): RefreshAntigravityOnceAsync clamps anchor from 500_000 -> 100_000.
+        now = 100_000;
+        Assert.False(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            ReadUnavailable,
+            () => now,
+            CancellationToken.None,
+            _ => Task.FromResult<bool?>(true)));
+        Assert.Equal(1, cliCalls);
+
+        // 60 s after the clamped anchor (160_000, long before old 560_000), the retry fires again.
+        now = 160_000;
+        Assert.True(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.Ok, Sample())); },
+            () => now,
+            CancellationToken.None,
+            _ => Task.FromResult<bool?>(true)));
+        Assert.Equal(2, cliCalls);
+
+        // Repeat with a failure at 400_000 followed by a clock jump back to 20_000 and manual refreshes.
+        now = 400_000;
+        Assert.False(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            ReadUnavailable,
+            () => now,
+            CancellationToken.None,
+            _ => Task.FromResult<bool?>(true)));
+        Assert.Equal(3, cliCalls);
+
+        now = 20_000;
+        monitor.OnAntigravityManualRefresh(now);
+        Assert.False(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            ReadUnavailable,
+            () => now,
+            CancellationToken.None,
+            _ => Task.FromResult<bool?>(true)));
+        Assert.Equal(3, cliCalls);
+
+        now = 80_000;
+        monitor.OnAntigravityManualRefresh(now);
+        Assert.True(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.Ok, Sample())); },
+            () => now,
+            CancellationToken.None,
+            _ => Task.FromResult<bool?>(true)));
+        Assert.Equal(4, cliCalls);
+    }
 }
 
 [Collection("Process deadline")]

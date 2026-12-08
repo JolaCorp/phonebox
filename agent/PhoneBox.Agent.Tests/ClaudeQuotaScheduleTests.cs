@@ -10,6 +10,7 @@ using Xunit;
 /// here reads the real token or reaches api.anthropic.com. The usage endpoint is rate limited per account and shared
 /// with Claude Code, so these tests count the requests PhoneBox would send.
 /// </summary>
+[Collection("Quota wake")]
 public sealed class ClaudeQuotaScheduleTests : IDisposable
 {
     private const long Minute = 60_000;
@@ -879,6 +880,201 @@ public sealed class ClaudeQuotaScheduleTests : IDisposable
             OnSend?.Invoke();
             Assert.Equal("https://api.anthropic.com/api/oauth/usage", request.RequestUri!.ToString());
             return Task.FromResult(_next());
+        }
+    }
+}
+
+[CollectionDefinition("Quota wake", DisableParallelization = true)]
+public sealed class QuotaWakeCollection;
+
+[Collection("Quota wake")]
+public sealed class QuotaWakeCoalescingTests : IDisposable
+{
+    private readonly string _dir = Directory.CreateTempSubdirectory("phonebox-quota-wake-").FullName;
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, recursive: true); } catch (IOException) { }
+    }
+
+    private QuotaMonitor Agent() => new(NullLogger<QuotaMonitor>.Instance)
+    {
+        ClaudeCachePath = Path.Combine(_dir, "claude-quota.json"),
+        CredentialsPath = Path.Combine(_dir, "credentials.json"),
+        ReadKeychain = static () => null,
+    };
+
+    [Fact]
+    public async Task RefreshNowAsyncCoalescesOverlappingManualRefreshes()
+    {
+        var monitor = Agent();
+        var passes = 0;
+        var pass1Done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pass3Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasePass3 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cts = new CancellationTokenSource();
+
+        var loop = monitor.RunUsageLoopForTestAsync(
+            cts.Token,
+            refreshCodexBar: async _ =>
+            {
+                var n = Interlocked.Increment(ref passes);
+                if (n == 1) pass1Done.TrySetResult();
+                else if (n == 3)
+                {
+                    pass3Entered.TrySetResult();
+                    await releasePass3.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+            },
+            refreshAntigravity: static _ => Task.FromResult(true),
+            refreshClaude: static (_, _) => Task.CompletedTask,
+            refreshGrok: static (_, _) => Task.CompletedTask,
+            refreshOllama: static (_, _) => Task.CompletedTask,
+            refreshVibe: static (_, _) => Task.CompletedTask);
+
+        try
+        {
+            await pass1Done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // Complete one fast manual refresh (pass 2) so SignalPassComplete has run and the loop is idle in Wake.Delay.
+            await monitor.RefreshNowAsync(TimeSpan.FromSeconds(5), cts.Token);
+            Assert.Equal(2, Volatile.Read(ref passes));
+
+            var req1 = monitor.RefreshNowAsync(TimeSpan.FromSeconds(5), cts.Token);
+            await pass3Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var req2 = monitor.RefreshNowAsync(TimeSpan.FromSeconds(5), cts.Token);
+            await Task.Delay(40, cts.Token);
+            Assert.False(req1.IsCompleted);
+            Assert.False(req2.IsCompleted);
+            Assert.Equal(3, Volatile.Read(ref passes));
+
+            releasePass3.TrySetResult();
+            await Task.WhenAll(req1, req2).WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.Delay(50, cts.Token);
+            Assert.Equal(3, Volatile.Read(ref passes));
+        }
+        finally
+        {
+            releasePass3.TrySetResult();
+            await cts.CancelAsync();
+            try { await loop; } catch (OperationCanceledException) { }
+        }
+    }
+
+    [Fact]
+    public async Task RefreshNowAsyncWhileBackgroundPassRunsQueuesSingleManualPassForMultipleCallers()
+    {
+        var monitor = Agent();
+        var passes = 0;
+        var pass1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasePass1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pass2Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasePass2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cts = new CancellationTokenSource();
+
+        var loop = monitor.RunUsageLoopForTestAsync(
+            cts.Token,
+            refreshCodexBar: async _ =>
+            {
+                var n = Interlocked.Increment(ref passes);
+                if (n == 1)
+                {
+                    pass1Entered.TrySetResult();
+                    await releasePass1.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                else if (n == 2)
+                {
+                    pass2Entered.TrySetResult();
+                    await releasePass2.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+            },
+            refreshAntigravity: static _ => Task.FromResult(true),
+            refreshClaude: static (_, _) => Task.CompletedTask,
+            refreshGrok: static (_, _) => Task.CompletedTask,
+            refreshOllama: static (_, _) => Task.CompletedTask,
+            refreshVibe: static (_, _) => Task.CompletedTask);
+
+        try
+        {
+            await pass1Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var req1 = monitor.RefreshNowAsync(TimeSpan.FromSeconds(5), cts.Token);
+            await Task.Delay(20, cts.Token);
+            var req2 = monitor.RefreshNowAsync(TimeSpan.FromSeconds(5), cts.Token);
+            await Task.Delay(20, cts.Token);
+
+            Assert.Equal(1, Volatile.Read(ref passes));
+            Assert.False(req1.IsCompleted);
+            Assert.False(req2.IsCompleted);
+
+            releasePass1.TrySetResult();
+            await pass2Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(req1.IsCompleted);
+            Assert.False(req2.IsCompleted);
+
+            releasePass2.TrySetResult();
+            await Task.WhenAll(req1, req2).WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.Delay(50, cts.Token);
+            Assert.Equal(2, Volatile.Read(ref passes));
+        }
+        finally
+        {
+            releasePass1.TrySetResult();
+            releasePass2.TrySetResult();
+            await cts.CancelAsync();
+            try { await loop; } catch (OperationCanceledException) { }
+        }
+    }
+
+    [Fact]
+    public async Task RefreshNowAsyncHonorsWaitBudgetWithoutCancelingPass()
+    {
+        Assert.Equal(TimeSpan.FromMilliseconds(9_500), QuotaMonitor.RefreshWaitBudget);
+
+        var monitor = Agent();
+        var passes = 0;
+        var pass1Done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pass3Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasePass3 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pass3Finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cts = new CancellationTokenSource();
+
+        var loop = monitor.RunUsageLoopForTestAsync(
+            cts.Token,
+            refreshCodexBar: async _ =>
+            {
+                var n = Interlocked.Increment(ref passes);
+                if (n == 1) pass1Done.TrySetResult();
+                else if (n == 3)
+                {
+                    pass3Entered.TrySetResult();
+                    await releasePass3.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    pass3Finished.TrySetResult();
+                }
+            },
+            refreshAntigravity: static _ => Task.FromResult(true),
+            refreshClaude: static (_, _) => Task.CompletedTask,
+            refreshGrok: static (_, _) => Task.CompletedTask,
+            refreshOllama: static (_, _) => Task.CompletedTask,
+            refreshVibe: static (_, _) => Task.CompletedTask);
+
+        try
+        {
+            await pass1Done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await monitor.RefreshNowAsync(TimeSpan.FromSeconds(5), cts.Token);
+
+            var boundedWait = monitor.RefreshNowAsync(TimeSpan.FromMilliseconds(80), cts.Token);
+            await pass3Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await boundedWait.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.False(pass3Finished.Task.IsCompleted);
+
+            releasePass3.TrySetResult();
+            await pass3Finished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            releasePass3.TrySetResult();
+            await cts.CancelAsync();
+            try { await loop; } catch (OperationCanceledException) { }
         }
     }
 }

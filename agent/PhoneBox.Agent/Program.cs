@@ -332,7 +332,7 @@ app.Use(async (ctx, next) =>
         if (RequestTimings.RouteOf(ctx.GetEndpoint(), ctx.Request.Method) is { } route)
         {
             timings.Add(route, ms);
-            var slowLogMs = route == "POST /api/quotas/refresh" ? 9_500L : RequestTimings.SlowMs;
+            var slowLogMs = route == "POST /api/quotas/refresh" ? 9_400L : RequestTimings.SlowMs;
             if (ms >= slowLogMs && ctx.Request.Method != "GET") app.Logger.LogInformation("slow request: {Route} took {Ms} ms", route, ms);
         }
     }

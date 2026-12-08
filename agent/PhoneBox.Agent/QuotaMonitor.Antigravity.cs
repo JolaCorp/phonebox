@@ -29,7 +29,7 @@ public sealed partial class QuotaMonitor
         public override string ToString() => $"{Scheme}://{Host}:{Port}";
     }
 
-    private HttpClient? _loopbackTlsClient;
+    private volatile HttpClient? _loopbackTlsClient;
 
     /// <summary>Only for the Antigravity server's HTTPS port; the shared client keeps full certificate validation.</summary>
     private HttpClient LoopbackTlsHttp
@@ -99,6 +99,7 @@ public sealed partial class QuotaMonitor
     internal void OnAntigravityManualRefresh(long now)
     {
         _nextAntigravity = 0;
+        if (_antigravityCliFailedAt > now) _antigravityCliFailedAt = now;
         if (_antigravityCliFailedAt > 0 && now - _antigravityCliFailedAt >= AntigravityCliRefreshCooldownMs)
             _antigravityCliFailedAt = 0;
     }
@@ -113,7 +114,7 @@ public sealed partial class QuotaMonitor
         (eps, token) => ReadAntigravityAsync(Http, eps, token, LoopbackTlsHttp),
         FindAntigravityCli,
         async (cli, token) => await ReadAntigravityCliOutcomeAsync(cli, token, signedIn: await AntigravitySignedInHereAsync(token)),
-        static () => Environment.TickCount64,
+        static () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
         ct,
         AntigravitySignedInHereAsync);
 
@@ -153,7 +154,9 @@ public sealed partial class QuotaMonitor
         }
         else
         {
-            if (!AntigravityCliDue(_antigravityCliFailedAt, clock(), _antigravityCliWaitMs)
+            var now = clock();
+            if (_antigravityCliFailedAt > now) _antigravityCliFailedAt = now;
+            if (!AntigravityCliDue(_antigravityCliFailedAt, now, _antigravityCliWaitMs)
                 && _antigravityCliAwaitKeyring
                 && isSignedIn is not null && await isSignedIn(ct) == true)
             {
@@ -250,7 +253,7 @@ public sealed partial class QuotaMonitor
         return false;
     }
 
-    /// <summary>When the last CLI read failed (Environment.TickCount64), or 0.</summary>
+    /// <summary>When the last CLI read failed (epoch ms from the active clock), or 0.</summary>
     private long _antigravityCliFailedAt;
 
     /// <summary>How long a failed CLI read waits before the CLI is run again when sign-in is required or unverified.</summary>
