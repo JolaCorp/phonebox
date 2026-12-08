@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.10.20 — 2026-12-08
+
+- **Microphone widget (#1408, #1423)**: added a mute-only layout to the Microphone widget.
+- **RAM stat tile (#1416)**: show RAM usage percentage as the main tile value, with used/total GB as the detail line.
+- **Android Lock Task mode (#1421)**: leave Device Owner-managed `LOCK_TASK_MODE_LOCKED` sessions alone when PhoneBox's own screen-pinning setting is disabled.
+- **Antigravity quota discovery (#1428)**: scan `Process.GetProcesses()` once per discovery pass instead of once per process name.
+
+## 0.10.19 — 2026-12-08
+
+- **Linux Now Playing cover art (#1414)**: decode `data:` base64 image URIs from `mpris:artUrl`, follow public HTTP redirects for album art URLs, and recognize Brave/Edge/Opera Chromium temp cover files.
+- **Codex completion chimes (#1410)**: fix false and missed completion chimes by tracking real turn boundaries and ignoring non-turn/stale state transitions.
+
 ## 0.10.18 — 2026-12-07
 
 - **Top memory processes (#1409)**: `/api/procs` now always includes the highest-RAM process groups alongside the highest-CPU ones (and the panel requests `top=200`), so idle high-memory processes are never dropped on busy systems.
