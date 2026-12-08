@@ -16899,22 +16899,22 @@
   };
   for (const [lang, [hint, key, removeKey]] of Object.entries(ollamaHint)) {
     STRINGS[lang] = Object.assign(STRINGS[lang] || {}, { 's.quotas.ollamaHint': hint, 's.quotas.ollamaKey': key, 's.quotas.ollamaRemoveKey': removeKey });
-    CATALOG[lang] = { ...CATALOG[lang], Ollama: 'Ollama' };
+    CATALOG[lang] = { ...CATALOG[lang], Ollama: 'Ollama', Gemini: 'Gemini' };
   }
   // The quota card's labels for Ollama's limits: a legacy plan's Session, and a current plan's Monthly credits
   // (Monthly is the label Grok's monthly credit window uses too), and a current plan's subtitle, the dollars left.
   const quotaLabels = {
-    tr: ['Oturum', 'Aylık', '${n} kaldı', 'Satın alınan ${n}'], de: ['Sitzung', 'Monatlich', '${n} übrig', 'Gekauft ${n}'], fr: ['Session', 'Mensuel', '${n} restants', 'Acheté ${n}'],
-    es: ['Sesión', 'Mensual', 'Quedan ${n}', 'Comprado ${n}'], it: ['Sessione', 'Mensile', '${n} rimanenti', 'Acquistato ${n}'], pt: ['Sessão', 'Mensal', 'Restam ${n}', 'Comprado ${n}'],
-    'pt-BR': ['Sessão', 'Mensal', 'Restam ${n}', 'Comprado ${n}'], ro: ['Sesiune', 'Lunar', '${n} rămași', 'Cumpărat ${n}'], nl: ['Sessie', 'Maandelijks', '${n} over', 'Gekocht ${n}'],
-    pl: ['Sesja', 'Miesięczny', 'Pozostało ${n}', 'Zakupione ${n}'], ru: ['Сессия', 'Ежемесячно', 'Осталось ${n}', 'Куплено ${n}'], el: ['Συνεδρία', 'Μηνιαίο', 'Απομένουν ${n}', 'Αγορασμένα ${n}'],
-    vi: ['Phiên', 'Hàng tháng', 'Còn ${n}', 'Đã mua ${n}'], zh: ['会话', '每月', '剩余 ${n}', '已购买 ${n}'], ja: ['セッション', '月間', '残り ${n}', '購入済み ${n}'],
-    ko: ['세션', '월간', '${n} 남음', '구매 ${n}'], id: ['Sesi', 'Bulanan', 'Sisa ${n}', 'Dibeli ${n}'], th: ['เซสชัน', 'รายเดือน', 'เหลือ ${n}', 'ซื้อแล้ว ${n}'],
-    uk: ['Сесія', 'Щомісячно', 'Залишилось ${n}', 'Придбано ${n}'], hi: ['सत्र', 'मासिक', '${n} शेष', 'खरीदा गया ${n}'], cs: ['Relace', 'Měsíční', 'Zbývá ${n}', 'Zakoupeno ${n}'],
-    ar: ['الجلسة', 'شهري', 'متبقٍ ${n}', 'تم الشراء ${n}'], 'zh-Hant': ['工作階段', '每月', '剩餘 ${n}', '已購買 ${n}'],
+    tr: ['Oturum', 'Aylık', '${n} kaldı', 'Satın alınan ${n}', 'Yenileniyor…'], de: ['Sitzung', 'Monatlich', '${n} übrig', 'Gekauft ${n}', 'Wird aktualisiert…'], fr: ['Session', 'Mensuel', '${n} restants', 'Acheté ${n}', 'Actualisation…'],
+    es: ['Sesión', 'Mensual', 'Quedan ${n}', 'Comprado ${n}', 'Actualizando…'], it: ['Sessione', 'Mensile', '${n} rimanenti', 'Acquistato ${n}', 'Aggiornamento…'], pt: ['Sessão', 'Mensal', 'Restam ${n}', 'Comprado ${n}', 'A atualizar…'],
+    'pt-BR': ['Sessão', 'Mensal', 'Restam ${n}', 'Comprado ${n}', 'Atualizando…'], ro: ['Sesiune', 'Lunar', '${n} rămași', 'Cumpărat ${n}', 'Se reîmprospătează…'], nl: ['Sessie', 'Maandelijks', '${n} over', 'Gekocht ${n}', 'Vernieuwen…'],
+    pl: ['Sesja', 'Miesięczny', 'Pozostało ${n}', 'Zakupione ${n}', 'Odświeżanie…'], ru: ['Сессия', 'Ежемесячно', 'Осталось ${n}', 'Куплено ${n}', 'Обновление…'], el: ['Συνεδρία', 'Μηνιαίο', 'Απομένουν ${n}', 'Αγορασμένα ${n}', 'Ανανέωση…'],
+    vi: ['Phiên', 'Hàng tháng', 'Còn ${n}', 'Đã mua ${n}', 'Đang làm mới…'], zh: ['会话', '每月', '剩余 ${n}', '已购买 ${n}', '正在刷新…'], ja: ['セッション', '月間', '残り ${n}', '購入済み ${n}', '更新中…'],
+    ko: ['세션', '월간', '${n} 남음', '구매 ${n}', '새로 고치는 중…'], id: ['Sesi', 'Bulanan', 'Sisa ${n}', 'Dibeli ${n}', 'Menyegarkan…'], th: ['เซสชัน', 'รายเดือน', 'เหลือ ${n}', 'ซื้อแล้ว ${n}', 'กำลังรีเฟรช…'],
+    uk: ['Сесія', 'Щомісячно', 'Залишилось ${n}', 'Придбано ${n}', 'Оновлення…'], hi: ['सत्र', 'मासिक', '${n} शेष', 'खरीदा गया ${n}', 'ताज़ा हो रहा है…'], cs: ['Relace', 'Měsíční', 'Zbývá ${n}', 'Zakoupeno ${n}', 'Obnovování…'],
+    ar: ['الجلسة', 'شهري', 'متبقٍ ${n}', 'تم الشراء ${n}', 'جارٍ التحديث…'], 'zh-Hant': ['工作階段', '每月', '剩餘 ${n}', '已購買 ${n}', '正在重新整理…'],
   };
-  for (const [lang, [session, monthly, left, purchased]] of Object.entries(quotaLabels)) {
-    PANEL[lang] = { ...PANEL[lang], Session: session, Monthly: monthly, '${n} left': left, 'Purchased ${n}': purchased };
+  for (const [lang, [session, monthly, left, purchased, refreshing]] of Object.entries(quotaLabels)) {
+    PANEL[lang] = { ...PANEL[lang], Session: session, Monthly: monthly, '${n} left': left, 'Purchased ${n}': purchased, 'Refreshing…': refreshing };
   }
 
   // Open on phone: the arrow that lists the connected phones, and the line under the list while none is ticked (#1320)
