@@ -32,7 +32,15 @@ public sealed partial class QuotaMonitor
     private HttpClient? _loopbackTlsClient;
 
     /// <summary>Only for the Antigravity server's HTTPS port; the shared client keeps full certificate validation.</summary>
-    private HttpClient LoopbackTlsHttp => _loopbackTlsClient ??= NewHttpClient(NewLoopbackTlsHandler());
+    private HttpClient LoopbackTlsHttp
+    {
+        get
+        {
+            if (_loopbackTlsClient is { } existing) return existing;
+            lock (_httpClientLock)
+                return _loopbackTlsClient ??= NewHttpClient(NewLoopbackTlsHandler());
+        }
+    }
 
     /// <summary>
     /// A handler that accepts a certificate which fails validation only for requests to this computer, where the
@@ -63,13 +71,24 @@ public sealed partial class QuotaMonitor
     internal readonly record struct AntigravityUsageRun(bool AuthRequired, ToolProcess.Result? Result);
 
     private bool _antigravityNeedsSignIn;
+    private long _antigravityCliWaitMs = AntigravityCliRetryMs;
+    private int _antigravityCliFailures;
+    private bool _antigravityCliAwaitKeyring;
 
     private void ResetAntigravityState()
     {
         _antigravity = null;
         _nextAntigravity = 0;
+        ResetAntigravityCliBackoff();
+    }
+
+    private void ResetAntigravityCliBackoff()
+    {
         _antigravityCliFailedAt = 0;
+        _antigravityCliWaitMs = AntigravityCliRetryMs;
+        _antigravityCliFailures = 0;
         _antigravityNeedsSignIn = false;
+        _antigravityCliAwaitKeyring = false;
     }
 
     /// <summary>
@@ -123,24 +142,32 @@ public sealed partial class QuotaMonitor
         if (provider is not null)
         {
             _antigravity = provider;
-            _antigravityCliFailedAt = 0;
-            _antigravityNeedsSignIn = false;
+            ResetAntigravityCliBackoff();
             return true;
         }
 
         var cli = findCli();
         if (cli is null)
         {
-            _antigravityCliFailedAt = 0;
-            _antigravityNeedsSignIn = false;
+            ResetAntigravityCliBackoff();
         }
         else
         {
-            if (_antigravityNeedsSignIn && !AntigravityCliDue(_antigravityCliFailedAt, clock())
+            if (!AntigravityCliDue(_antigravityCliFailedAt, clock(), _antigravityCliWaitMs)
+                && _antigravityCliAwaitKeyring
                 && isSignedIn is not null && await isSignedIn(ct) == true)
-                _antigravityCliFailedAt = 0;
+            {
+                if (_antigravityNeedsSignIn)
+                    ResetAntigravityCliBackoff();
+                else
+                {
+                    _antigravityCliAwaitKeyring = false;
+                    _antigravityCliFailures = 1;
+                    _antigravityCliWaitMs = AntigravityCliTransientRetryMs;
+                }
+            }
 
-            if (AntigravityCliDue(_antigravityCliFailedAt, clock()))
+            if (AntigravityCliDue(_antigravityCliFailedAt, clock(), _antigravityCliWaitMs))
             {
                 AntigravityCliRead cliRead;
                 try
@@ -163,18 +190,47 @@ public sealed partial class QuotaMonitor
                 if (cliRead.Outcome == AntigravityCliOutcome.Ok && cliRead.Provider is not null)
                 {
                     _antigravity = cliRead.Provider;
-                    _antigravityCliFailedAt = 0;
-                    _antigravityNeedsSignIn = false;
+                    ResetAntigravityCliBackoff();
                     return true;
                 }
 
-                // a CLI that is not signed in can open Antigravity's sign-in on each run (#861): after a failed read it is
-                // asked again only after AntigravityCliRetryMs, while the app's own server is still read on every refresh
+                // a CLI that is not signed in can open Antigravity's sign-in on each run (#861): keep the 30-minute backoff
+                // whenever sign-in is required or keyring sign-in is unconfirmed, while transient failures with a confirmed
+                // signed-in credential use a short bounded retry instead of locking out for 30 minutes
+                var signedIn = isSignedIn is not null ? await isSignedIn(ct) : null;
+                if (!IsAntigravityEnabled())
+                {
+                    ResetAntigravityState();
+                    return false;
+                }
+
                 _antigravityCliFailedAt = clock();
                 _antigravityNeedsSignIn = cliRead.Outcome == AntigravityCliOutcome.AuthRequired;
-                log.LogInformation(_antigravityNeedsSignIn
-                    ? "Antigravity CLI needs sign-in: asked again in 30 minutes"
-                    : "Antigravity CLI gave no quota (not signed in?): asked again in 30 minutes");
+                if (_antigravityNeedsSignIn)
+                {
+                    _antigravityCliWaitMs = AntigravityCliRetryMs;
+                    _antigravityCliFailures = 0;
+                    _antigravityCliAwaitKeyring = signedIn != true;
+                    log.LogInformation("Antigravity CLI needs sign-in: asked again in 30 minutes");
+                }
+                else if (signedIn == true)
+                {
+                    _antigravityCliAwaitKeyring = false;
+                    _antigravityCliFailures++;
+                    _antigravityCliWaitMs = Math.Min(
+                        AntigravityCliTransientMaxRetryMs,
+                        AntigravityCliTransientRetryMs << Math.Clamp(_antigravityCliFailures - 1, 0, 3));
+                    var waitMinutes = Math.Max(1L, _antigravityCliWaitMs / 60_000);
+                    log.LogInformation("Antigravity CLI gave no quota (signed in): retry in {Minutes} {Unit}",
+                        waitMinutes, waitMinutes == 1 ? "minute" : "minutes");
+                }
+                else
+                {
+                    _antigravityCliAwaitKeyring = true;
+                    _antigravityCliFailures = 0;
+                    _antigravityCliWaitMs = AntigravityCliRetryMs;
+                    log.LogInformation("Antigravity CLI gave no quota (not signed in?): asked again in 30 minutes");
+                }
             }
         }
 
@@ -197,14 +253,23 @@ public sealed partial class QuotaMonitor
     /// <summary>When the last CLI read failed (Environment.TickCount64), or 0.</summary>
     private long _antigravityCliFailedAt;
 
-    /// <summary>How long a failed CLI read waits before the CLI is run again.</summary>
+    /// <summary>How long a failed CLI read waits before the CLI is run again when sign-in is required or unverified.</summary>
     internal const long AntigravityCliRetryMs = 30 * 60_000;
+
+    /// <summary>Initial retry wait after a transient CLI failure while keyring confirms signed-in.</summary>
+    internal const long AntigravityCliTransientRetryMs = 60_000;
+
+    /// <summary>Maximum retry wait after consecutive transient CLI failures while keyring confirms signed-in.</summary>
+    internal const long AntigravityCliTransientMaxRetryMs = 5 * 60_000;
 
     /// <summary>Minimum gap before a manual /api/refresh may retry a failed CLI read.</summary>
     internal const long AntigravityCliRefreshCooldownMs = 60_000;
 
     /// <summary>Whether the CLI may run now: never failed, or failed at least <see cref="AntigravityCliRetryMs"/> ago.</summary>
-    internal static bool AntigravityCliDue(long failedAt, long now) => failedAt == 0 || now - failedAt >= AntigravityCliRetryMs;
+    internal static bool AntigravityCliDue(long failedAt, long now) => AntigravityCliDue(failedAt, now, AntigravityCliRetryMs);
+
+    /// <summary>Whether the CLI may run now against a given retry wait window.</summary>
+    internal static bool AntigravityCliDue(long failedAt, long now, long waitMs) => failedAt == 0 || now - failedAt >= waitMs;
 
     /// <summary>Finds the CLI on PATH or in a standard per-user installation.</summary>
     private static string? FindAntigravityCli() => ToolProcess.Find("agy") ?? AntigravityCliCandidates(

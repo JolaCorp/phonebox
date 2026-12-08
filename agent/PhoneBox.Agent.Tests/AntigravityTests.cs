@@ -1091,6 +1091,156 @@ public sealed class AntigravityTests
         Assert.Equal(2, cliCalls);
         Assert.Null(Assert.Single(monitor.Snapshot()).Error);
     }
+
+    [Fact]
+    public async Task TransientUnavailableWithKeyringSignInUsesShortEscalatingBackoffInsteadOf30Minutes()
+    {
+        var monitor = new QuotaMonitor(NullLogger<QuotaMonitor>.Instance);
+        var cliCalls = 0;
+        long tick = 1_000;
+        var liveProvider = new QuotaProvider("antigravity", "Antigravity", "Pro",
+            [new QuotaLimit("Weekly", 14.2, null, 604800, "normal")], null, 1000, null);
+
+        // First transient failure while Keychain/keyring confirms signed-in: waits 1 minute, not 30 minutes.
+        Assert.False(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.Unavailable, null)); },
+            () => tick,
+            CancellationToken.None,
+            _ => Task.FromResult<bool?>(true)));
+        Assert.Equal(1, cliCalls);
+        Assert.Equal("Could not read local Antigravity quotas", Assert.Single(monitor.Snapshot()).Error);
+
+        // 30 s later (< 60 s transient retry): still skipped cleanly.
+        tick = 31_000;
+        Assert.False(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.Unavailable, null)); },
+            () => tick,
+            CancellationToken.None,
+            _ => Task.FromResult<bool?>(true)));
+        Assert.Equal(1, cliCalls);
+
+        // 60 s after first failure: retries automatically (< 30 m!), fails again -> next transient window escalates to 2 m.
+        tick = 61_000;
+        Assert.False(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.Unavailable, null)); },
+            () => tick,
+            CancellationToken.None,
+            _ => Task.FromResult<bool?>(true)));
+        Assert.Equal(2, cliCalls);
+
+        // 60 s after second failure: still in 2 m window -> skipped.
+        tick = 121_000;
+        Assert.False(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.Ok, liveProvider)); },
+            () => tick,
+            CancellationToken.None,
+            _ => Task.FromResult<bool?>(true)));
+        Assert.Equal(2, cliCalls);
+
+        // 2 m after second failure (still far below 30 m): retries and recovers.
+        tick = 181_000;
+        Assert.True(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.Ok, liveProvider)); },
+            () => tick,
+            CancellationToken.None,
+            _ => Task.FromResult<bool?>(true)));
+        Assert.Equal(3, cliCalls);
+        Assert.Null(Assert.Single(monitor.Snapshot()).Error);
+    }
+
+    [Fact]
+    public async Task TransientUnavailableShrinks30MinuteBackoffOnceKeyringCheckRecovers()
+    {
+        var monitor = new QuotaMonitor(NullLogger<QuotaMonitor>.Instance);
+        var cliCalls = 0;
+        long tick = 1_000;
+        bool? keyringSignedIn = null;
+        var liveProvider = new QuotaProvider("antigravity", "Antigravity", "Pro",
+            [new QuotaLimit("Weekly", 14.2, null, 604800, "normal")], null, 1000, null);
+
+        // Both CLI and keyring check fail transiently at T=1s -> cautiously starts in 30 m window.
+        Assert.False(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.Unavailable, null)); },
+            () => tick,
+            CancellationToken.None,
+            _ => Task.FromResult(keyringSignedIn)));
+        Assert.Equal(1, cliCalls);
+
+        // Keyring recovers at T=20s -> shrinks wait from 30 m down to 60 s (does not relaunch inside 60 s).
+        tick = 20_000;
+        keyringSignedIn = true;
+        Assert.False(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.Ok, liveProvider)); },
+            () => tick,
+            CancellationToken.None,
+            _ => Task.FromResult(keyringSignedIn)));
+        Assert.Equal(1, cliCalls);
+
+        // Once 60 s have passed since failure (T=61s), retries and succeeds.
+        tick = 61_000;
+        Assert.True(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.Ok, liveProvider)); },
+            () => tick,
+            CancellationToken.None,
+            _ => Task.FromResult(keyringSignedIn)));
+        Assert.Equal(2, cliCalls);
+        Assert.Null(Assert.Single(monitor.Snapshot()).Error);
+    }
+
+    [Fact]
+    public async Task AuthRequiredStillWaits30MinutesEvenWhenKeyringItemAlreadyExists()
+    {
+        var monitor = new QuotaMonitor(NullLogger<QuotaMonitor>.Instance);
+        var cliCalls = 0;
+        long tick = 1_000;
+
+        Assert.False(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.AuthRequired, null)); },
+            () => tick,
+            CancellationToken.None,
+            _ => Task.FromResult<bool?>(true)));
+        Assert.Equal(1, cliCalls);
+        Assert.Equal("Not signed in to Antigravity CLI", Assert.Single(monitor.Snapshot()).Error);
+
+        // Explicit AuthRequired with a pre-existing (stale) keyring item must keep the 30-minute #861 guard.
+        tick = 120_000;
+        Assert.False(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.AuthRequired, null)); },
+            () => tick,
+            CancellationToken.None,
+            _ => Task.FromResult<bool?>(true)));
+        Assert.Equal(1, cliCalls);
+    }
 }
 
 [Collection("Process deadline")]

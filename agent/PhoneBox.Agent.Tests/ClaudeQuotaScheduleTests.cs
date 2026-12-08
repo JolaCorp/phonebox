@@ -830,6 +830,32 @@ public sealed class ClaudeQuotaScheduleTests : IDisposable
         Assert.True(Wake.Count > before);
     }
 
+    [Fact]
+    public async Task RunUsagePassAsyncRunsAllProvidersConcurrently()
+    {
+        var monitor = Agent();
+        var entered = 0;
+        var allEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        async Task EnterBarrierAsync()
+        {
+            if (Interlocked.Increment(ref entered) == 6)
+                allEntered.TrySetResult();
+            await allEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        await monitor.RunUsagePassAsync(
+            CancellationToken.None,
+            refreshCodexBar: _ => EnterBarrierAsync(),
+            refreshAntigravity: async _ => { await EnterBarrierAsync(); return true; },
+            refreshClaude: (_, _) => EnterBarrierAsync(),
+            refreshGrok: (_, _) => EnterBarrierAsync(),
+            refreshOllama: (_, _) => EnterBarrierAsync(),
+            refreshVibe: (_, _) => EnterBarrierAsync());
+
+        Assert.Equal(6, entered);
+    }
+
     private sealed class FakeAnthropic : HttpMessageHandler
     {
         private Func<HttpResponseMessage> _next = () => new HttpResponseMessage(HttpStatusCode.InternalServerError);

@@ -43,8 +43,17 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
     // IPv4 first: on networks where IPv6 is advertised but not routable, the default connect fails with
     // "Socket is not connected" instead of falling back, which breaks the quota checks.
     private HttpClient? _httpClient;
-    private HttpClient Http => _httpClient ??= NewHttpClient(HttpHandler
-        ?? new SocketsHttpHandler { ConnectCallback = (ctx, ct) => ConnectIpv4First(ctx.DnsEndPoint, ct) });
+    private readonly Lock _httpClientLock = new();
+    private HttpClient Http
+    {
+        get
+        {
+            if (_httpClient is { } existing) return existing;
+            lock (_httpClientLock)
+                return _httpClient ??= NewHttpClient(HttpHandler
+                    ?? new SocketsHttpHandler { ConnectCallback = (ctx, ct) => ConnectIpv4First(ctx.DnsEndPoint, ct) });
+        }
+    }
 
     /// <summary>For tests: a fake handler instead of the network.</summary>
     internal HttpMessageHandler? HttpHandler { get; init; }
@@ -571,67 +580,11 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
                     }
                     OnAntigravityManualRefresh(Environment.TickCount64);
                 }
-                if (Environment.TickCount64 >= _nextCodexBar)
-                {
-                    var path = ToolProcess.Find("codexbar");
-                    try
-                    {
-                        if (path is null)
-                            _external = _external.Select(p => p with { Error = "CodexBar is not installed" }).ToList();
-                        else
-                        {
-                            var latest = await CodexBar.ReadAsync(path, ct);
-                            _external = CodexBar.Merge(_external, latest, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                        }
-                        // Keep the usual 3-minute interval even when Cursor fails persistently under launchd (avoids hammering Claude's rate-limited usage endpoint).
-                        _nextCodexBar = Environment.TickCount64 + 180_000;
-                    }
-                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
-                    catch (Exception ex)
-                    {
-                        log.LogDebug("CodexBar: {Message}", ex.Message);
-                        // Do not wipe last-good limits — only mark an error when there is nothing to show.
-                        _external = _external.Select(p => p.Limits.Count > 0 ? p : p with { Error = "CodexBar refresh failed" }).ToList();
-                        _nextCodexBar = Environment.TickCount64 + 60_000;
-                    }
-                }
-                CodexTick();
-
-                if (!IsAntigravityEnabled())
-                {
-                    ResetAntigravityState();
-                }
-                else if (Environment.TickCount64 >= _nextAntigravity)
-                {
-                    try
-                    {
-                        var ok = await RefreshAntigravity(ct);
-                        _nextAntigravity = Environment.TickCount64 + (ok ? 60_000 : 30_000);
-                    }
-                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
-                    catch (Exception ex)
-                    {
-                        log.LogWarning("antigravity quota: {Msg}", ex.Message); // never end the loop for Claude, Codex, Grok and Ollama
-                        _nextAntigravity = Environment.TickCount64 + 30_000;
-                    }
-                }
-
                 try
                 {
-                    await ClaudeTickAsync(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct);
-                    await ExtraClaudeTickAsync(config?.Get().Claude.ExtraCredentialDirs ?? [], DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct);
+                    await RunUsagePassAsync(ct);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
-                catch (Exception ex) { log.LogWarning("claude quota: {Msg}", ex.Message); } // never end the loop for Codex, Antigravity, Grok and Ollama
-                try { await GrokTickAsync(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct); }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
-                catch (Exception ex) { log.LogWarning("grok quota: {Msg}", ex.Message); }
-                try { await OllamaTickAsync(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct); }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
-                catch (Exception ex) { log.LogWarning("ollama quota: {Msg}", ex.Message); }
-                try { await VibeTickAsync(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct); }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
-                catch (Exception ex) { log.LogWarning("vibe quota: {Msg}", ex.Message); }
                 SignalPassComplete(wakes);
                 // Zero when the CodexBar deadline has already passed (do not sleep another 15 s); otherwise min(15 s, remaining).
                 var untilCodex = Math.Max(0L, _nextCodexBar - Environment.TickCount64);
@@ -648,6 +601,119 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
                 _passWaiter = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 prev.TrySetResult();
             }
+        }
+    }
+
+    /// <summary>
+    /// Runs one quota pass across all independent providers concurrently so slower CLIs (agy, grok, codexbar) overlap
+    /// instead of stacking past /api/quotas/refresh's 10 s wait budget.
+    /// </summary>
+    internal async Task RunUsagePassAsync(CancellationToken ct,
+        Func<CancellationToken, Task>? refreshCodexBar = null,
+        Func<CancellationToken, Task<bool>>? refreshAntigravity = null,
+        Func<long, CancellationToken, Task>? refreshClaude = null,
+        Func<long, CancellationToken, Task>? refreshGrok = null,
+        Func<long, CancellationToken, Task>? refreshOllama = null,
+        Func<long, CancellationToken, Task>? refreshVibe = null)
+    {
+        CodexTick();
+
+        var codexBarTask = RunCodexBarPassAsync();
+        var antigravityTask = RunAntigravityPassAsync();
+        var claudeTask = RunClaudePassAsync();
+        var grokTask = RunGrokPassAsync();
+        var ollamaTask = RunOllamaPassAsync();
+        var vibeTask = RunVibePassAsync();
+        await Task.WhenAll(codexBarTask, antigravityTask, claudeTask, grokTask, ollamaTask, vibeTask);
+
+        async Task RunCodexBarPassAsync()
+        {
+            if (Environment.TickCount64 < _nextCodexBar) return;
+            try
+            {
+                if (refreshCodexBar is not null)
+                    await refreshCodexBar(ct);
+                else
+                {
+                    var path = ToolProcess.Find("codexbar");
+                    if (path is null)
+                        _external = _external.Select(p => p with { Error = "CodexBar is not installed" }).ToList();
+                    else
+                    {
+                        var latest = await CodexBar.ReadAsync(path, ct);
+                        _external = CodexBar.Merge(_external, latest, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                    }
+                }
+                // Keep the usual 3-minute interval even when Cursor fails persistently under launchd (avoids hammering Claude's rate-limited usage endpoint).
+                _nextCodexBar = Environment.TickCount64 + 180_000;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                log.LogDebug("CodexBar: {Message}", ex.Message);
+                // Do not wipe last-good limits — only mark an error when there is nothing to show.
+                _external = _external.Select(p => p.Limits.Count > 0 ? p : p with { Error = "CodexBar refresh failed" }).ToList();
+                _nextCodexBar = Environment.TickCount64 + 60_000;
+            }
+        }
+
+        async Task RunAntigravityPassAsync()
+        {
+            if (!IsAntigravityEnabled())
+            {
+                ResetAntigravityState();
+                return;
+            }
+            if (Environment.TickCount64 < _nextAntigravity) return;
+            try
+            {
+                var ok = await (refreshAntigravity is not null ? refreshAntigravity(ct) : RefreshAntigravity(ct));
+                _nextAntigravity = Environment.TickCount64 + (ok ? 60_000 : 30_000);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                log.LogWarning("antigravity quota: {Msg}", ex.Message); // never end the loop for Claude, Codex, Grok and Ollama
+                _nextAntigravity = Environment.TickCount64 + 30_000;
+            }
+        }
+
+        async Task RunClaudePassAsync()
+        {
+            try
+            {
+                var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                if (refreshClaude is not null)
+                    await refreshClaude(now, ct);
+                else
+                {
+                    await ClaudeTickAsync(now, ct);
+                    await ExtraClaudeTickAsync(config?.Get().Claude.ExtraCredentialDirs ?? [], DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct);
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { log.LogWarning("claude quota: {Msg}", ex.Message); } // never end the loop for Codex, Antigravity, Grok and Ollama
+        }
+
+        async Task RunGrokPassAsync()
+        {
+            try { await (refreshGrok is not null ? refreshGrok(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct) : GrokTickAsync(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct)); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { log.LogWarning("grok quota: {Msg}", ex.Message); }
+        }
+
+        async Task RunOllamaPassAsync()
+        {
+            try { await (refreshOllama is not null ? refreshOllama(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct) : OllamaTickAsync(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct)); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { log.LogWarning("ollama quota: {Msg}", ex.Message); }
+        }
+
+        async Task RunVibePassAsync()
+        {
+            try { await (refreshVibe is not null ? refreshVibe(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct) : VibeTickAsync(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct)); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { log.LogWarning("vibe quota: {Msg}", ex.Message); }
         }
     }
 
