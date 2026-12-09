@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
@@ -619,6 +620,7 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
                         _claudeRefusedAt = 0;
                         _claudeBypassShared = true;
                     }
+                    OnClaudeManualRefresh(refreshNowMs);
                     OnAntigravityManualRefresh(refreshNowMs);
                 }
                 lock (_passLock)
@@ -787,17 +789,81 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
     private const long ClaudeUnrecognizedMs = 900_000;
     private const long ClaudeTokenRecheckMs = 60_000;
     private const long ClaudeRefusedRetryMs = 1_800_000; // a refusal may be a passing one (a proxy, an outage)
+    internal const long ClaudeCliRefreshCooldownMs = 15 * 60_000;
+    internal const long ClaudeCliManualRefreshCooldownMs = 60_000;
 
     private int _claudeOffline;         // consecutive requests that could not reach the server
     private string? _claudeRefused;     // fingerprint of the token the server refused (never the token itself)
     private long _claudeRefusedAt;
     private bool _claudeAwaitingToken;  // expired, missing or refused: only the sign-in is read until it changes
     private long _claudeCredsReadAt;
+    private long _claudeCliRefreshAt;
     private int _claudeUnreadable;      // sign-in files in a row that were not valid JSON
     private string? _keychainState;     // what the Keychain item held last time, so the log says it once (#994)
     private string? _claudeCredsStamp;  // mtime:size stamp of CredentialsPath so new sign-ins bypass wait windows
     private string? _claudeLastPrint;   // fingerprint of the last valid non-empty Claude token
     private bool _claudeBypassShared;   // consumed once after a manual refresh while awaiting/errored
+
+    /// <summary>Custom Claude config folder (<c>CLAUDE_CONFIG_DIR</c>) for extra-account CLI refreshes; null for default <c>~/.claude</c>.</summary>
+    internal string? ClaudeConfigDir { get; init; }
+
+    /// <summary>For tests: overrides discovery of the <c>claude</c> CLI binary.</summary>
+    internal Func<string?>? FindClaudeCli { get; init; }
+
+    /// <summary>For tests: replaces invoking <c>claude doctor</c> to refresh an expired or refused OAuth sign-in.</summary>
+    internal Func<string, string?, CancellationToken, Task<bool>>? RunClaudeCliRefresh { get; init; }
+
+    private bool CanAutoRefreshClaudeCli =>
+        RunClaudeCliRefresh is not null
+        || (ReadKeychain is null && (CredentialsPath == DefaultCredentialsPath || ClaudeConfigDir is not null));
+
+    /// <summary>Lets a manual refresh re-run <c>claude doctor</c> once at least <see cref="ClaudeCliManualRefreshCooldownMs"/> has passed.</summary>
+    internal void OnClaudeManualRefresh(long nowMs)
+    {
+        if (_claudeCliRefreshAt > nowMs) _claudeCliRefreshAt = 0;
+        if (_claudeCliRefreshAt > 0 && nowMs - _claudeCliRefreshAt >= ClaudeCliManualRefreshCooldownMs)
+            _claudeCliRefreshAt = 0;
+        foreach (var extra in _extraClaude.Values)
+            extra.OnClaudeManualRefresh(nowMs);
+    }
+
+    internal static IEnumerable<string> ClaudeCliCandidates(bool windows, string home, string localAppData)
+    {
+        if (windows)
+        {
+            if (localAppData.Length > 0)
+                yield return Path.Combine(localAppData, "Programs", "claude", "claude.exe");
+            if (home.Length > 0)
+                yield return Path.Combine(home, ".local", "bin", "claude.exe");
+            yield break;
+        }
+        if (home.Length > 0)
+        {
+            yield return Path.Combine(home, ".local", "bin", "claude");
+            yield return Path.Combine(home, ".claude", "local", "claude");
+        }
+        yield return "/opt/homebrew/bin/claude";
+        yield return "/usr/local/bin/claude";
+    }
+
+    private static string? FindClaudeCliDefault() =>
+        ToolProcess.Find("claude") ?? ClaudeCliCandidates(
+            OperatingSystem.IsWindows(),
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)).FirstOrDefault(File.Exists);
+
+    private static async Task<bool> RunClaudeCliRefreshDefaultAsync(string cliPath, string? configDir, CancellationToken ct)
+    {
+        var start = new ProcessStartInfo(cliPath);
+        start.ArgumentList.Add("doctor");
+        start.Environment["BROWSER"] = "false";
+        start.Environment["NO_COLOR"] = "1";
+        start.Environment["DISABLE_AUTOUPDATER"] = "1";
+        if (!string.IsNullOrEmpty(configDir))
+            start.Environment["CLAUDE_CONFIG_DIR"] = configDir;
+        var result = await ToolProcess.RunAsync(start, TimeSpan.FromSeconds(15), ct, stdin: "");
+        return result.ExitCode == 0;
+    }
 
     /// <summary>The shared schedule: when the next request may go out, and the message to show until then.</summary>
     /// <param name="Refused">Fingerprint (a hash prefix, not the token) of the token Anthropic refused, and when.</param>
@@ -835,45 +901,8 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
         _claudeBypassShared = false;
         var clock = System.Diagnostics.Stopwatch.StartNew(); // the reads below (the Keychain, the shared files) take time too
 
-        // Claude Code may be rewriting the file right now: try again on the next pass
-        string? json = null;
-        try { if (File.Exists(CredentialsPath)) json = await File.ReadAllTextAsync(CredentialsPath, ct); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return; }
-        // Claude Code signed in only inside WSL (Also watch Claude Code in WSL): its sign-in there, when Windows has no
-        // file or only Claude Desktop's plan without a token. A Windows sign-in with a token always comes first.
-        if ((CredentialsPath == DefaultCredentialsPath || FindWslCredentials is not null) && !HasCliSignIn(json))
-        {
-            // the first running distro whose file holds a sign-in; one with only a plan (or unreadable) is passed over.
-            // Each distro is asked about again right before its file is read: one that stopped while an earlier file was
-            // read is skipped instead of started by the read.
-            foreach (var (distro, wsl) in WslCredentialsPaths())
-            {
-                if (distro is not null && !WslHomes.IsRunning(distro)) continue;
-                try
-                {
-                    var wslJson = await File.ReadAllTextAsync(wsl, ct);
-                    if (HasCliSignIn(wslJson)) { json = wslJson; break; }
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-            }
-        }
-        // macOS: Claude Code stores the credentials in the login Keychain (read-only access). It is read when there is
-        // no file, and when the file's token is missing or expired: a stale file must not hide a renewed Keychain sign-in.
-        var fromKeychain = false;
-        if (KeychainReader() is { } readKeychain
-            && (json is null || SignInExpiry(json) is not { } fileExpiry || fileExpiry > 0 && fileExpiry - nowMs < ClaudeTokenMarginMs))
-        {
-            var keychain = readKeychain();
-            var state = KeychainState(keychain);
-            if (state != _keychainState)
-            {
-                _keychainState = state;
-                log.LogInformation("claude quota: Claude Code's Keychain item: {State}", state);
-            }
-            var picked = PickCredentials(json, keychain);
-            fromKeychain = picked is not null && ReferenceEquals(picked, keychain);
-            json = picked;
-        }
+        var (json, fromKeychain, ioError) = await ReadClaudeCredentialsAsync(nowMs, ct);
+        if (ioError) return;
         if (string.IsNullOrEmpty(json))
         {
             // Claude Code is not set up here
@@ -883,46 +912,54 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
             return;
         }
 
-        string plan, token;
-        long expires;
-        try
+        var parsed = ParseClaudeCredentials(json, nowMs, fromKeychain);
+        if (parsed.SignIn is not { } signIn)
         {
-            using var creds = JsonDocument.Parse(json);
-            if (creds.RootElement.ValueKind != JsonValueKind.Object
-                || !creds.RootElement.TryGetProperty("claudeAiOauth", out var o) || o.ValueKind != JsonValueKind.Object)
+            if (parsed.JsonBroken)
             {
-                _claude = Keep("Claude", fromKeychain ? KeychainNoSignIn : "Not signed in to Claude Code");
-                _claudeAwaitingToken = true;
-                return;
+                // read mid-write: the next pass reads the whole file. Twice in a row, the file itself is broken: say so on
+                // the card (keeping the last reading) and read it again every minute until it is repaired.
+                if (++_claudeUnreadable < 2) return;
+                _claude = Keep(_claude?.Plan ?? "Claude", "The Claude Code sign-in file can't be read");
             }
-            plan = PlanLabel(Str(o, "subscriptionType"), Str(o, "rateLimitTier"));
-            token = Str(o, "accessToken") ?? "";
-            // TryGetInt64 throws on a non-number; an unknown expiry is left to the server to judge
-            expires = o.TryGetProperty("expiresAt", out var e) && e.ValueKind == JsonValueKind.Number && e.TryGetInt64(out var ms) ? ms : 0;
-        }
-        catch (JsonException)
-        {
-            // read mid-write: the next pass reads the whole file. Twice in a row, the file itself is broken: say so on
-            // the card (keeping the last reading) and read it again every minute until it is repaired.
-            if (++_claudeUnreadable < 2) return;
-            _claude = Keep(_claude?.Plan ?? "Claude", "The Claude Code sign-in file can't be read");
+            else
+            {
+                _claudeUnreadable = 0;
+                _claude = Keep("Claude", parsed.Error!);
+            }
             _claudeAwaitingToken = true;
             return;
         }
         _claudeUnreadable = 0;
 
-        var print = token.Length == 0 ? "" : Fingerprint(token);
-        // A plan without a token is what the Claude Desktop app leaves in the file: it keeps its own sign-in to itself,
-        // so only a Claude Code command-line sign-in can be used here (#247)
-        var wait = token.Length == 0 ? NoCliSignIn
-            : expires > 0 && expires - nowMs < ClaudeTokenMarginMs ? "Token expired; it will refresh when Claude Code runs"
-            : print == _claudeRefused && nowMs - _claudeRefusedAt is >= 0 and < ClaudeRefusedRetryMs ? RefusedMessage : null;
+        var print = signIn.Token.Length == 0 ? "" : Fingerprint(signIn.Token);
+        var wait = ClaudeTokenWaitReason(signIn.Token, print, signIn.Expires, nowMs);
+        if (wait is not null && signIn.Token.Length > 0 && signIn.HasValidRefreshToken && CanAutoRefreshClaudeCli
+            && await TryRefreshClaudeSignInAsync(nowMs, ct) is { } nextSignIn)
+        {
+            var nextPrint = nextSignIn.Token.Length == 0 ? "" : Fingerprint(nextSignIn.Token);
+            if (ClaudeTokenWaitReason(nextSignIn.Token, nextPrint, nextSignIn.Expires, nowMs) is null)
+            {
+                log.LogInformation("claude quota: refreshed Claude Code OAuth token via claude doctor");
+                signIn = nextSignIn;
+                print = nextPrint;
+                wait = null;
+                _claudeNextAt = 0;
+                _claudeRefused = null;
+                _claudeRefusedAt = 0;
+                _claudeFailures = 0;
+                bypassShared = true;
+            }
+        }
+
         _claudeAwaitingToken = wait is not null;
         if (wait is not null)
         {
-            _claude = Keep(plan, wait);
+            _claude = Keep(signIn.Plan, wait);
             return;
         }
+
+        var (plan, token) = (signIn.Plan, signIn.Token);
 
         var tokenChanged = !string.IsNullOrEmpty(print) && _claudeLastPrint is not null && print != _claudeLastPrint;
         if (!string.IsNullOrEmpty(print))
@@ -989,6 +1026,111 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
         SaveClaudeSchedule(new ClaudeSchedule(next, _claudeFailures, error, refused, refusedAt));
     }
 
+    private readonly record struct ParsedClaudeSignIn(string Plan, string Token, long Expires, bool HasValidRefreshToken);
+
+    private async Task<(string? Json, bool FromKeychain, bool StopOnIoError)> ReadClaudeCredentialsAsync(long nowMs, CancellationToken ct)
+    {
+        // Claude Code may be rewriting the file right now: try again on the next pass
+        string? json = null;
+        try { if (File.Exists(CredentialsPath)) json = await File.ReadAllTextAsync(CredentialsPath, ct); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return (null, false, true); }
+        // Claude Code signed in only inside WSL (Also watch Claude Code in WSL): its sign-in there, when Windows has no
+        // file or only Claude Desktop's plan without a token. A Windows sign-in with a token always comes first.
+        if ((CredentialsPath == DefaultCredentialsPath || FindWslCredentials is not null) && !HasCliSignIn(json))
+        {
+            // the first running distro whose file holds a sign-in; one with only a plan (or unreadable) is passed over.
+            // Each distro is asked about again right before its file is read: one that stopped while an earlier file was
+            // read is skipped instead of started by the read.
+            foreach (var (distro, wsl) in WslCredentialsPaths())
+            {
+                if (distro is not null && !WslHomes.IsRunning(distro)) continue;
+                try
+                {
+                    var wslJson = await File.ReadAllTextAsync(wsl, ct);
+                    if (HasCliSignIn(wslJson)) { json = wslJson; break; }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
+        }
+        // macOS: Claude Code stores the credentials in the login Keychain (read-only access). It is read when there is
+        // no file, and when the file's token is missing or expired: a stale file must not hide a renewed Keychain sign-in.
+        var fromKeychain = false;
+        if (KeychainReader() is { } readKeychain
+            && (json is null || SignInExpiry(json) is not { } fileExpiry || fileExpiry > 0 && fileExpiry - nowMs < ClaudeTokenMarginMs))
+        {
+            var keychain = readKeychain();
+            var state = KeychainState(keychain);
+            if (state != _keychainState)
+            {
+                _keychainState = state;
+                log.LogInformation("claude quota: Claude Code's Keychain item: {State}", state);
+            }
+            var picked = PickCredentials(json, keychain);
+            fromKeychain = picked is not null && ReferenceEquals(picked, keychain);
+            json = picked;
+        }
+        return (json, fromKeychain, false);
+    }
+
+    private static (ParsedClaudeSignIn? SignIn, bool JsonBroken, string? Error) ParseClaudeCredentials(
+        string json, long nowMs, bool fromKeychain)
+    {
+        try
+        {
+            using var creds = JsonDocument.Parse(json);
+            if (creds.RootElement.ValueKind != JsonValueKind.Object
+                || !creds.RootElement.TryGetProperty("claudeAiOauth", out var o) || o.ValueKind != JsonValueKind.Object)
+                return (null, false, fromKeychain ? KeychainNoSignIn : "Not signed in to Claude Code");
+            var plan = PlanLabel(Str(o, "subscriptionType"), Str(o, "rateLimitTier"));
+            var token = Str(o, "accessToken") ?? "";
+            // TryGetInt64 throws on a non-number; an unknown expiry is left to the server to judge
+            var expires = o.TryGetProperty("expiresAt", out var e) && e.ValueKind == JsonValueKind.Number && e.TryGetInt64(out var ms) ? ms : 0;
+            var refreshToken = Str(o, "refreshToken");
+            long? refreshExpires = o.TryGetProperty("refreshTokenExpiresAt", out var re) && re.ValueKind == JsonValueKind.Number && re.TryGetInt64(out var rms) ? rms : null;
+            var hasValidRefreshToken = !string.IsNullOrEmpty(refreshToken)
+                && (refreshExpires is not { } expMs || expMs <= 0 || expMs - nowMs >= ClaudeTokenMarginMs);
+            return (new ParsedClaudeSignIn(plan, token, expires, hasValidRefreshToken), false, null);
+        }
+        catch (JsonException)
+        {
+            return (null, true, null);
+        }
+    }
+
+    private string? ClaudeTokenWaitReason(string token, string print, long expires, long nowMs) =>
+        // A plan without a token is what the Claude Desktop app leaves in the file: it keeps its own sign-in to itself,
+        // so only a Claude Code command-line sign-in can be used here (#247)
+        token.Length == 0 ? NoCliSignIn
+        : expires > 0 && expires - nowMs < ClaudeTokenMarginMs ? "Token expired; it will refresh when Claude Code runs"
+        : print == _claudeRefused && nowMs - _claudeRefusedAt is >= 0 and < ClaudeRefusedRetryMs ? RefusedMessage : null;
+
+    /// <summary>
+    /// Invokes <c>claude doctor</c> when an access token is expired or refused while a valid refresh token exists,
+    /// keeping OAuth token rotation and Keychain locking solely inside Claude Code.
+    /// </summary>
+    private async Task<ParsedClaudeSignIn?> TryRefreshClaudeSignInAsync(long nowMs, CancellationToken ct)
+    {
+        if (_claudeCliRefreshAt > nowMs) _claudeCliRefreshAt = 0;
+        if (_claudeCliRefreshAt != 0 && nowMs - _claudeCliRefreshAt < ClaudeCliRefreshCooldownMs) return null;
+        if ((FindClaudeCli ?? FindClaudeCliDefault)() is not { } cli) return null;
+        _claudeCliRefreshAt = nowMs;
+        var refreshed = false;
+        try
+        {
+            refreshed = await (RunClaudeCliRefresh ?? RunClaudeCliRefreshDefaultAsync)(cli, ClaudeConfigDir, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            log.LogDebug("claude quota: auto-refresh failed ({Kind})", ex.GetType().Name);
+            return null;
+        }
+        if (!refreshed) return null;
+        var (json, fromKeychain, ioError) = await ReadClaudeCredentialsAsync(nowMs, ct);
+        if (ioError || string.IsNullOrEmpty(json)) return null;
+        return ParseClaudeCredentials(json, nowMs, fromKeychain).SignIn;
+    }
+
     // ------------------------------------------------------------------ Extra Claude accounts
     // Each extra Claude Code config folder gets a reader of its own (its own token, schedule, back-off and cache), so
     // one account that is expired or rate limited never holds up or stands in for another.
@@ -1017,6 +1159,7 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
                 _extraClaude[key] = m = new QuotaMonitor(log)
                 {
                     CredentialsPath = Path.Combine(dir, ".credentials.json"),
+                    ClaudeConfigDir = ReadKeychain is null ? dir : null,
                     KeychainService = service,
                     ReadKeychain = ReadKeychain is null ? null : () => null, // a test's monitor never reaches the real Keychain
                     ClaudeCachePath = Path.Combine(Path.GetDirectoryName(ClaudeCachePath)!, $"claude-quota-{Fingerprint(key)}.json"),

@@ -857,6 +857,226 @@ public sealed class ClaudeQuotaScheduleTests : IDisposable
         Assert.Equal(6, entered);
     }
 
+    private static string SignInJsonWithRefresh(string token, long expiresAt, string? refreshToken = null, long? refreshExpiresAt = null)
+    {
+        var oauth = new Dictionary<string, object>
+        {
+            ["accessToken"] = token,
+            ["expiresAt"] = expiresAt,
+            ["subscriptionType"] = "max",
+            ["rateLimitTier"] = "default_claude_max_20x",
+        };
+        if (refreshToken is not null) oauth["refreshToken"] = refreshToken;
+        if (refreshExpiresAt is { } r) oauth["refreshTokenExpiresAt"] = r;
+        return System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, object> { ["claudeAiOauth"] = oauth });
+    }
+
+    [Fact]
+    public void ClaudeCliCandidatesIncludeStandardPerUserInstallLocations()
+    {
+        var unix = QuotaMonitor.ClaudeCliCandidates(windows: false, "/home/user", "").ToArray();
+        Assert.Contains("/home/user/.local/bin/claude", unix);
+        Assert.Contains("/home/user/.claude/local/claude", unix);
+        Assert.Contains("/opt/homebrew/bin/claude", unix);
+        Assert.Contains("/usr/local/bin/claude", unix);
+
+        var win = QuotaMonitor.ClaudeCliCandidates(windows: true, @"C:\Users\u", @"C:\Users\u\AppData\Local").ToArray();
+        Assert.Contains(Path.Combine(@"C:\Users\u\AppData\Local", "Programs", "claude", "claude.exe"), win);
+        Assert.Contains(Path.Combine(@"C:\Users\u", ".local", "bin", "claude.exe"), win);
+    }
+
+    [Fact]
+    public async Task ExpiredTokenWithValidRefreshTokenTriggersClaudeDoctorAndFetchesUsageInSameTick()
+    {
+        _keychain = SignInJsonWithRefresh("expired-tok", _t0 - 60_000, "refresh-tok", _t0 + 86_400_000);
+        _api.Respond(HttpStatusCode.OK, Usage);
+        var cliCalls = 0;
+        var seenDirs = new List<string?>();
+        var agent = new QuotaMonitor(NullLogger<QuotaMonitor>.Instance)
+        {
+            ClaudeCachePath = Path.Combine(_dir, "claude-quota.json"),
+            CredentialsPath = Creds,
+            HttpHandler = _api,
+            ReadKeychain = () => _keychain,
+            ClaudeConfigDir = "/tmp/custom-claude",
+            FindClaudeCli = () => "/mock/claude",
+            RunClaudeCliRefresh = (_, configDir, _) =>
+            {
+                cliCalls++;
+                seenDirs.Add(configDir);
+                _keychain = SignInJsonWithRefresh("refreshed-token", _t0 + 7_200_000, "refresh-tok-2", _t0 + 86_400_000);
+                return Task.FromResult(true);
+            },
+        };
+
+        await agent.ClaudeTickAsync(_t0, default);
+
+        Assert.Equal(1, cliCalls);
+        Assert.Equal(["/tmp/custom-claude"], seenDirs);
+        Assert.Equal(1, _api.Calls);
+        Assert.Equal("refreshed-token", _api.LastToken);
+        var card = Claude(agent);
+        Assert.Null(card.Error);
+        Assert.Equal(42, Assert.Single(card.Limits).Percent);
+    }
+
+    [Fact]
+    public async Task ExpiredTokenWithoutRefreshTokenOrExpiredRefreshTokenSkipsClaudeDoctor()
+    {
+        var cliCalls = 0;
+        QuotaMonitor MakeAgent() => new(NullLogger<QuotaMonitor>.Instance)
+        {
+            ClaudeCachePath = Path.Combine(_dir, $"claude-quota-{Guid.NewGuid():N}.json"),
+            CredentialsPath = Creds,
+            HttpHandler = _api,
+            ReadKeychain = () => _keychain,
+            FindClaudeCli = () => "/mock/claude",
+            RunClaudeCliRefresh = (_, _, _) => { cliCalls++; return Task.FromResult(true); },
+        };
+
+        _keychain = SignInJsonWithRefresh("expired-no-refresh", _t0 - 60_000);
+        var noRefresh = MakeAgent();
+        await noRefresh.ClaudeTickAsync(_t0, default);
+        Assert.Equal(0, cliCalls);
+        Assert.Contains("expired", Claude(noRefresh).Error);
+
+        _keychain = SignInJsonWithRefresh("expired-with-stale-refresh", _t0 - 60_000, "stale-refresh", _t0 + 10_000);
+        var staleRefresh = MakeAgent();
+        await staleRefresh.ClaudeTickAsync(_t0, default);
+        Assert.Equal(0, cliCalls);
+        Assert.Contains("expired", Claude(staleRefresh).Error);
+        Assert.Equal(0, _api.Calls);
+    }
+
+    [Fact]
+    public async Task FailedClaudeDoctorRespectsCooldownAndBackwardClockClamp()
+    {
+        _keychain = SignInJsonWithRefresh("expired-tok", _t0 - 60_000, "refresh-tok", _t0 + 86_400_000);
+        var cliCalls = 0;
+        var shouldSucceed = false;
+        _api.Respond(HttpStatusCode.OK, Usage);
+        var agent = new QuotaMonitor(NullLogger<QuotaMonitor>.Instance)
+        {
+            ClaudeCachePath = Path.Combine(_dir, "claude-quota.json"),
+            CredentialsPath = Creds,
+            HttpHandler = _api,
+            ReadKeychain = () => _keychain,
+            FindClaudeCli = () => "/mock/claude",
+            RunClaudeCliRefresh = (_, _, _) =>
+            {
+                cliCalls++;
+                if (shouldSucceed)
+                    _keychain = SignInJsonWithRefresh("recovered-tok", _t0 + 86_400_000, "refresh-tok-2", _t0 + 172_800_000);
+                return Task.FromResult(shouldSucceed);
+            },
+        };
+
+        await agent.ClaudeTickAsync(_t0, default);
+        Assert.Equal(1, cliCalls);
+
+        // Inside 15 m cooldown: rechecks credentials at +5 m without re-running claude doctor.
+        await agent.ClaudeTickAsync(_t0 + 5 * Minute, default);
+        Assert.Equal(1, cliCalls);
+
+        // After 15 m cooldown: retries claude doctor and fails again cleanly.
+        await agent.ClaudeTickAsync(_t0 + QuotaMonitor.ClaudeCliRefreshCooldownMs, default);
+        Assert.Equal(2, cliCalls);
+
+        // Backward clock jump clamps _claudeCliRefreshAt so next pass can recover immediately.
+        shouldSucceed = true;
+        await agent.ClaudeTickAsync(_t0 + 2 * Minute, default);
+        Assert.Equal(3, cliCalls);
+        Assert.Equal(1, _api.Calls);
+        Assert.Equal("recovered-tok", _api.LastToken);
+        Assert.Null(Claude(agent).Error);
+    }
+
+    [Fact]
+    public async Task ManualRefreshClearsClaudeDoctorCooldownOnlyAfterMinimumGap()
+    {
+        _keychain = SignInJsonWithRefresh("expired-tok", _t0 - 60_000, "refresh-tok", _t0 + 86_400_000);
+        var cliCalls = 0;
+        var shouldSucceed = false;
+        _api.Respond(HttpStatusCode.OK, Usage);
+        var agent = new QuotaMonitor(NullLogger<QuotaMonitor>.Instance)
+        {
+            ClaudeCachePath = Path.Combine(_dir, "claude-quota.json"),
+            CredentialsPath = Creds,
+            HttpHandler = _api,
+            ReadKeychain = () => _keychain,
+            FindClaudeCli = () => "/mock/claude",
+            RunClaudeCliRefresh = (_, _, _) =>
+            {
+                cliCalls++;
+                if (shouldSucceed)
+                    _keychain = SignInJsonWithRefresh("manual-refreshed", _t0 + 7_200_000, "refresh-tok-2", _t0 + 86_400_000);
+                return Task.FromResult(shouldSucceed);
+            },
+        };
+
+        await agent.ClaudeTickAsync(_t0, default);
+        Assert.Equal(1, cliCalls);
+
+        // Within 60 s minimum manual cooldown: OnClaudeManualRefresh keeps cooldown active.
+        shouldSucceed = true;
+        agent.OnClaudeManualRefresh(_t0 + 20_000);
+        await agent.ClaudeTickAsync(_t0 + 61_000, default);
+        Assert.Equal(1, cliCalls);
+        Assert.Equal(0, _api.Calls);
+
+        // Once 60 s has elapsed: OnClaudeManualRefresh resets cooldown for an immediate retry.
+        agent.OnClaudeManualRefresh(_t0 + 61_000);
+        await agent.ClaudeTickAsync(_t0 + 122_000, default);
+        Assert.Equal(2, cliCalls);
+        Assert.Equal(1, _api.Calls);
+        Assert.Equal("manual-refreshed", _api.LastToken);
+        Assert.Null(Claude(agent).Error);
+    }
+
+    [Fact]
+    public async Task RefusedTokenWithValidRefreshTokenTriggersClaudeDoctorOnNextRecheck()
+    {
+        _keychain = SignInJsonWithRefresh("revoked-tok", _t0 + 7_200_000, "refresh-tok", _t0 + 86_400_000);
+        _api.Respond(HttpStatusCode.Unauthorized, "");
+        var cliCalls = 0;
+        var swapToken = false;
+        var agent = new QuotaMonitor(NullLogger<QuotaMonitor>.Instance)
+        {
+            ClaudeCachePath = Path.Combine(_dir, "claude-quota.json"),
+            CredentialsPath = Creds,
+            HttpHandler = _api,
+            ReadKeychain = () => _keychain,
+            FindClaudeCli = () => "/mock/claude",
+            RunClaudeCliRefresh = (_, _, _) =>
+            {
+                cliCalls++;
+                if (swapToken)
+                    _keychain = SignInJsonWithRefresh("renewed-after-401", _t0 + 7_200_000, "refresh-tok-2", _t0 + 86_400_000);
+                return Task.FromResult(true);
+            },
+        };
+
+        await agent.ClaudeTickAsync(_t0, default);
+        Assert.Equal(1, _api.Calls);
+        Assert.Equal(0, cliCalls);
+        Assert.Contains("Anthropic did not accept", Claude(agent).Error);
+
+        // Next 60 s recheck: claude doctor runs but keeps same revoked token -> must NOT re-send revoked token.
+        await agent.ClaudeTickAsync(_t0 + Minute, default);
+        Assert.Equal(1, cliCalls);
+        Assert.Equal(1, _api.Calls);
+
+        // After manual clear + token swap: claude doctor recovers immediately.
+        swapToken = true;
+        _api.Respond(HttpStatusCode.OK, Usage);
+        agent.OnClaudeManualRefresh(_t0 + Minute + QuotaMonitor.ClaudeCliManualRefreshCooldownMs);
+        await agent.ClaudeTickAsync(_t0 + 2 * Minute, default);
+        Assert.Equal(2, cliCalls);
+        Assert.Equal(2, _api.Calls);
+        Assert.Equal("renewed-after-401", _api.LastToken);
+        Assert.Null(Claude(agent).Error);
+    }
+
     private sealed class FakeAnthropic : HttpMessageHandler
     {
         private Func<HttpResponseMessage> _next = () => new HttpResponseMessage(HttpStatusCode.InternalServerError);
