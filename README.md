@@ -98,23 +98,6 @@ Open <http://127.0.0.1:8765> (or double-click the Windows tray icon). Under **Pa
 resize widgets, then **Save**. Use **Live preview** to see unsaved edits with live data.
 Swipe, tap the page dots or use the phone's volume keys to move between pages.
 
-<details>
-<summary><b>Other installation methods</b></summary>
-
-- **Manual download:** unzip the agent for your system from the [release page](https://github.com/ersinkoc/phonebox/releases/latest)
-  and run it. Install the APK on the phone. Checksums and build provenance accompany the release assets.
-- **Scoop (Windows):**
-
-  ```powershell
-  scoop bucket add phonebox https://github.com/ersinkoc/phonebox
-  scoop install main/adb phonebox/phonebox
-  ```
-
-- **From source:** see the [installation guide](docs/SETUP.md#other-ways-to-install) and [development guide](docs/DEVELOPMENT.md).
-- **winget:** manifests are prepared in [packaging/winget](packaging/winget); see the installation guide for details.
-
-</details>
-
 ## Pages & templates
 
 Start with Home, System, AI quotas, Sessions, Music, Planner, Automation or a Control Deck template, then adapt the
@@ -148,7 +131,7 @@ Musl Linux (such as Alpine) has no release build. See the [full compatibility ta
 
 | Guide | Contents |
 |---|---|
-| [Installation and connections](docs/SETUP.md) | Setup options, warnings, manual and source installs, USB, Wi-Fi, Tailscale, updates, uninstall and troubleshooting |
+| [Installation and connections](docs/SETUP.md) | Upstream setup reference. Use the Wi-Fi instructions above for this fork. and troubleshooting |
 | [User guide](docs/GUIDE.md) | Template gallery, widgets, AI integrations, editor, Claude Code prompts, webhooks and automation rules |
 | [Appearance](docs/APPEARANCE.md) | Fonts, surfaces, presets, inheritance and live preview |
 | [Control Deck](docs/CONTROL-DECK.md) | Audio, media, OBS, shortcuts, tasks, protocols, dependencies and platform limits |
