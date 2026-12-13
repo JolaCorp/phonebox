@@ -9,8 +9,10 @@ default:
     - test "$(uname -m)" = x86_64 && grep -qx ID=arch /etc/os-release
     - test "$(id -un)" = binteca-phonebox-ci
     - echo "$CI_COMMIT_SHA $CI_JOB_ID $CI_RUNNER_ID $(uname -sm)"
-    - export HOME="$CI_PROJECT_DIR/Harness" TMPDIR="$CI_PROJECT_DIR/Harness/tmp"
+    # .NET named pipes must fit the Linux Unix socket path limit.
+    - export TMPDIR="$HOME/Harness/$CI_JOB_ID" HOME="$CI_PROJECT_DIR/Harness"
     - mkdir -p "$TMPDIR"
+    - trap 'rm -rf -- "$TMPDIR"' EXIT
     - git archive HEAD | tar -x -C "$HOME"
     - cd "$HOME"
 

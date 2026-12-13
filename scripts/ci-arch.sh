@@ -3,7 +3,8 @@ set -euo pipefail
 test "${GITLAB_CI:-}" = true && test "$PWD" = "$CI_PROJECT_DIR/Harness" || exit 1
 
 download() {
-  curl -fsSL --retry 3 "$1" -o "$2"
+  echo "Downloading $2"
+  curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 --max-time 300 "$1" -o "$2"
   printf '%s  %s\n' "$3" "$2" | "$4" -c -
 }
 
@@ -22,8 +23,8 @@ case "$1" in
     sha256sum agent-release.tar.gz | tee agent-release.sha256
     ;;
   android)
-    download https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jdk_x64_linux_hotspot_21.0.13_9.tar.gz jdk.tar.gz \
-      d7f5d5cf865a2902b70ff549b97586a7d3f234e016f041ab447ea740c7d66d1c sha256sum
+    download https://corretto.aws/downloads/resources/21.0.13.1.2/amazon-corretto-21.0.13.1.2-linux-x64.tar.gz jdk.tar.gz \
+      2aaa2a9a43143b20ff0b28c8d0da27407b97dc40b160d9a2f60a26965815e948 sha256sum
     download https://dl.google.com/android/repository/commandlinetools-linux-15859902_latest.zip tools.zip \
       4e4c464f145a7512b57d088ac6c278c03c9eea610886b35a5e0804e74eedf583 sha256sum
     export JAVA_HOME="$HOME/java" ANDROID_HOME="$HOME/sdk" GRADLE_USER_HOME="$HOME/gradle-cache"
