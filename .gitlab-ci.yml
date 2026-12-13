@@ -27,5 +27,18 @@ android:
   script:
     - bash scripts/ci-arch.sh android
   artifacts:
-    paths: [Harness/panel-debug.apk, Harness/panel-debug.sha256]
+    paths: [Harness/panel-unsigned.apk, Harness/panel-unsigned.sha256]
     expire_in: 7 days
+
+sign-android:
+  stage: deploy
+  needs: [android]
+  when: manual
+  environment:
+    name: phonebox/android-signing
+    action: verify
+  script:
+    - bash scripts/ci-arch.sh sign
+  artifacts:
+    paths: [Harness/panel.apk, Harness/panel.sha256]
+    expire_in: 30 days

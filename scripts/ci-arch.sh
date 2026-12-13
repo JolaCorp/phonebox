@@ -22,7 +22,14 @@ case "$1" in
     tar czf agent-release.tar.gz -C release .
     sha256sum agent-release.tar.gz | tee agent-release.sha256
     ;;
-  android)
+  android|sign)
+    test "${CI_DEBUG_TRACE:-false}" != true
+    if [[ $1 == sign ]]; then
+      test -f "${PHONEBOX_ANDROID_SIGNING_CREDENTIAL:?Missing protected Android signing file}"
+      sha256sum -c panel-unsigned.sha256
+    else
+      test -z "${PHONEBOX_ANDROID_SIGNING_CREDENTIAL:-}"
+    fi
     download https://corretto.aws/downloads/resources/21.0.13.1.2/amazon-corretto-21.0.13.1.2-linux-x64.tar.gz jdk.tar.gz \
       2aaa2a9a43143b20ff0b28c8d0da27407b97dc40b160d9a2f60a26965815e948 sha256sum
     download https://dl.google.com/android/repository/commandlinetools-linux-15859902_latest.zip tools.zip \
@@ -36,10 +43,36 @@ case "$1" in
     manager="$ANDROID_HOME/cmdline-tools/bin/sdkmanager"
     printf 'y\n%.0s' {1..100} | bash "$manager" --sdk_root="$ANDROID_HOME" --licenses > licenses.log
     bash "$manager" --sdk_root="$ANDROID_HOME" 'platforms;android-35' 'build-tools;34.0.0' 'build-tools;35.0.0'
-    (cd android && bash gradlew --no-daemon --max-workers=3 testDebugUnitTest assembleDebug)
-    cp android/app/build/outputs/apk/debug/app-debug.apk panel-debug.apk
-    "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify panel-debug.apk
-    sha256sum panel-debug.apk | tee panel-debug.sha256
+    bt="$ANDROID_HOME/build-tools/35.0.0"
+    if [[ $1 == android ]]; then
+      # This runner has intermittent failures reaching the Gradle GitHub release redirect.
+      wrapper=android/gradle/wrapper/gradle-wrapper.properties
+      digest=$(sed -n 's/^distributionSha256Sum=//p' "$wrapper")
+      download https://repo.huaweicloud.com/gradle/gradle-8.11.1-bin.zip gradle-8.11.1-bin.zip "$digest" sha256sum
+      sed -i "s|^distributionUrl=.*|distributionUrl=file://$HOME/gradle-8.11.1-bin.zip|" "$wrapper"
+      (cd android && bash gradlew --no-daemon --max-workers=3 testDebugUnitTest assembleRelease)
+      cp android/app/build/outputs/apk/release/app-release-unsigned.apk panel-unsigned.apk
+      sha256sum panel-unsigned.apk | tee panel-unsigned.sha256
+    else
+      umask 077
+      python3 -B - "$bt" <<'PYTHON'
+import base64, json, os, pathlib, subprocess, sys, tempfile
+bt = pathlib.Path(sys.argv[1])
+with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as tmp:
+    key, cert = pathlib.Path(tmp)/"key.pk8", pathlib.Path(tmp)/"cert.pem"
+    credential = json.loads(pathlib.Path(os.environ["PHONEBOX_ANDROID_SIGNING_CREDENTIAL"]).read_text())
+    key.write_bytes(base64.b64decode(credential["private_key_der"]))
+    cert.write_text(credential["certificate_pem"])
+    subprocess.run([bt/"apksigner", "sign", "--key", key, "--cert", cert,
+                    "--out", "panel.apk", "panel-unsigned.apk"], check=True)
+PYTHON
+      "$bt/apksigner" verify --print-certs panel.apk | grep -F 'certificate SHA-256 digest: 5ea2f60a8281fc2f4c3c2903437b90fad7678d42fb7d0a8338082f24d71f6ec8'
+      "$bt/zipalign" -c 4 panel.apk
+      "$bt/aapt2" dump badging panel.apk > badging.txt
+      grep -F "package: name='net.oxog.phonebox.deskpanel'" badging.txt
+      if grep -q 'application-debuggable' badging.txt; then exit 1; fi
+      sha256sum panel.apk | tee panel.sha256
+    fi
     ;;
   *) exit 2 ;;
 esac

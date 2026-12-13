@@ -37,7 +37,9 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            // The protected Arch build hands an unsigned APK to a separate signing job.
+            signingConfig = if (System.getenv("GITLAB_CI") == "true") null
+                else signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
 
