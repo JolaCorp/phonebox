@@ -70,7 +70,7 @@ internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink? 
             return true;
         }
         if (lanPort is { } wifi && port == wifi)
-            return Lan.AuthorizeRequest(config.Get().Lan, method, path, origin, authorization, null) == Lan.LanAccess.Phone;
+            return Lan.AuthorizeRequest(config.Get().Lan, method, path, origin, authorization, null, id) == Lan.LanAccess.Phone;
         return false;
     }
 
@@ -114,7 +114,7 @@ internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink? 
             // or, for senders that cannot set headers, in ?token= (URLs end up in logs, so it must not be the phone's key).
             var lan = config.Get().Lan;
             var access = Lan.AuthorizeRequest(lan, ctx.Request.Method, ctx.Request.Path, origin,
-                ctx.Request.Headers.Authorization, ctx.Request.Query["token"]);
+                ctx.Request.Headers.Authorization, ctx.Request.Query["token"], ctx.Request.Headers["X-PhoneBox-Device"].ToString());
             if (access == Lan.LanAccess.Denied)
             {
                 ctx.Response.StatusCode = StatusCodes.Status403Forbidden;

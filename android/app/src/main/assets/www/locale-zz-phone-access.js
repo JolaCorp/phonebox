@@ -5,7 +5,7 @@ window.PhoneBoxLocaleData = Object.assign(pbNightMerge(window.PhoneBoxLocaleData
     "strings": {
       "s.phones.usbBlockNotSaved": "Phone disconnected, but its USB block could not be saved: after the agent restarts, its USB key is accepted again",
       "s.phones.disconnect": "Disconnect",
-      "s.phones.disconnectConfirm": "Disconnect this phone and block it from connecting again until you allow it?\n\nThis also changes the Wi-Fi key: every other phone on Wi-Fi will need to pair again.",
+      "s.phones.disconnectConfirm": "Disconnect this phone and block it from connecting again until you allow it?\n\nOther panels paired with this build stay connected. Older panels using the shared key will need to pair again.",
       "s.phones.disconnected": "Phone disconnected",
       "s.phones.allowed": "Phone allowed to reconnect",
       "s.phones.actionFailed": "Action failed",

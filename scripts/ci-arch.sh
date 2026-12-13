@@ -16,7 +16,7 @@ case "$1" in
     tar xzf sdk.tar.gz -C "$DOTNET_ROOT"
     export PATH="$DOTNET_ROOT:$PATH"
     dotnet --version
-    dotnet test agent/PhoneBox.Agent.Tests -c Release --filter 'FullyQualifiedName~LanTests|FullyQualifiedName~PanelEventDevicesTests|FullyQualifiedName~PairingTests|FullyQualifiedName~PhoneAccess|FullyQualifiedName~RequestGate|FullyQualifiedName~StateFrame|FullyQualifiedName~Antigravity|FullyQualifiedName~GrokQuota|FullyQualifiedName~ClaudeQuota'
+    dotnet test agent/PhoneBox.Agent.Tests -c Release --logger "console;verbosity=minimal"
     dotnet publish agent/PhoneBox.Agent -c Release -f net10.0 -r linux-x64 --self-contained -o release
     tar czf agent-release.tar.gz -C release .
     sha256sum agent-release.tar.gz | tee agent-release.sha256

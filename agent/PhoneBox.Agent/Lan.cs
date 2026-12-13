@@ -291,15 +291,25 @@ public static class Lan
         return id.Length > 0 && !id.Contains('/') && !id.Equals("history", StringComparison.OrdinalIgnoreCase);
     }
 
+    // A panel cannot reuse its credential with another installation's ID.
+    internal static string? DeviceToken(LanConfig lan, string? id)
+    {
+        if (!PhoneRegistry.IsValidId(id) || string.IsNullOrEmpty(lan.PanelKey)) return null;
+        var utf8 = System.Text.Encoding.UTF8;
+        return Convert.ToHexStringLower(HMACSHA256.HashData(utf8.GetBytes(lan.PanelKey), utf8.GetBytes(id!)));
+    }
+
     internal enum LanAccess { Denied, Phone, Webhook, PairingClaim }
 
-    internal static LanAccess AuthorizeRequest(LanConfig lan, string method, PathString path, string origin, string? authorization, string? queryToken)
+    internal static LanAccess AuthorizeRequest(LanConfig lan, string method, PathString path, string origin, string? authorization, string? queryToken, string? deviceId = null)
     {
         if (!lan.Enabled || origin != "" || !AllowedOverLan(path)) return LanAccess.Denied;
         // A hand-edited config can give both keys the same value. Every webhook sender then holds the phone key too,
         // and the agent cannot tell them apart, so that value is not trusted as a phone key until one of them changes.
         var sharedKey = string.Equals(lan.Token, lan.WebhookToken, StringComparison.Ordinal);
         if (!sharedKey && !string.IsNullOrEmpty(lan.Token) && Matches(authorization, lan.Token)) return LanAccess.Phone;
+        if (DeviceToken(lan, deviceId) is { } token && token != lan.WebhookToken && Matches(authorization, token))
+            return LanAccess.Phone;
         if (IsWebhook(path) && !string.IsNullOrEmpty(lan.WebhookToken)
             && (Matches(authorization, lan.WebhookToken) || MatchesQuery(queryToken, lan.WebhookToken)))
             return LanAccess.Webhook;

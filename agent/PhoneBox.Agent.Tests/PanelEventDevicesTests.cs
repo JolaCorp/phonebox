@@ -43,6 +43,7 @@ public sealed class PanelEventDevicesTests
         Assert.True(PanelEvent.TryTargets([], out var all));
         Assert.Null(all);
         Assert.True(PanelEvent.TryTargets(["abc123", "DEF456", "abc123"], out var ids));
+        Assert.NotNull(ids);
         Assert.Equal(["abc123", "DEF456"], ids);
         Assert.False(PanelEvent.TryTargets(["abc123", ""], out _));
         Assert.False(PanelEvent.TryTargets(["../etc"], out _));

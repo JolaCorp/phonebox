@@ -15,7 +15,7 @@ from pathlib import Path
 
 TEAM_ID = "7H64C3G53A"
 BUNDLE_ID = "io.binteca.phonebox"
-EXPECTED_HW_MODEL = "Mac17,9"
+AUTHORIZED_MODELS = ("Mac17,9", "Mac17,14")
 VERSION_RE = re.compile(r"^\d+(\.\d+){0,2}$")
 MACHO_MAGICS = {
     b"\xfe\xed\xfa\xce",
@@ -50,8 +50,8 @@ def sha256_file(path: Path) -> str:
 
 def verify_host() -> str:
     hw_model = subprocess.check_output(["sysctl", "-n", "hw.model"], text=True).strip()
-    if hw_model != EXPECTED_HW_MODEL:
-        raise RuntimeError(f"Expected macOS Apple Silicon build host {EXPECTED_HW_MODEL}, found {hw_model}")
+    if hw_model not in AUTHORIZED_MODELS:
+        raise RuntimeError(f"Expected macOS Apple Silicon build host {AUTHORIZED_MODELS}, found {hw_model}")
     return hw_model
 
 

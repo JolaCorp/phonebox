@@ -31,6 +31,36 @@ public class PhonesTests
     }
 
     [Fact]
+    public void WifiOnlyCredentialsAreBoundToTheDeviceAndOtherPanelsSurviveDisconnect()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"phonebox-wifi-{Guid.NewGuid():N}.json");
+        File.WriteAllText(path, """{"lan":{"enabled":true}}""");
+        try
+        {
+            var store = new ConfigStore(path);
+            store.PersistGenerated();
+            var gate = new RequestGate(8765, [], null, 8766, store, _ => false, NullLogger.Instance);
+            var a = Lan.DeviceToken(store.Get().Lan, "panelA1");
+            var b = Lan.DeviceToken(store.Get().Lan, "panelB1");
+            Assert.NotNull(a);
+            Assert.NotNull(b);
+            Assert.NotEqual(a, b);
+            bool Allowed(string id, string token, int port = 8766) =>
+                gate.PhoneAllowed(port, true, "GET", "/api/state", "", "Bearer " + token, id);
+            Assert.True(Allowed("panelA1", a));
+            Assert.True(Allowed("panelB1", b));
+            Assert.False(Allowed("panelB1", a));
+            Assert.False(Allowed("panelA1", a, 8767));
+            Assert.False(Allowed("panelA1", a, 8765));
+            Assert.Equal(200, PhoneAccess.SetBlocked(store, "panelA1", true).Status);
+            Assert.False(Allowed("panelA1", a));
+            Assert.True(Allowed("panelB1", b));
+            Assert.Equal(b, Lan.DeviceToken(new ConfigStore(path).Get().Lan, "panelB1"));
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
     public void EachPhoneGetsItsPagesInTheUsualOrder()
     {
         var c = Config(new[] { new { id = "desk", name = "Desk", pages = new[] { "clock", "home" } } });

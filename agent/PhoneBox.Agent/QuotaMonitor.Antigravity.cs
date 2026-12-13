@@ -88,6 +88,8 @@ public sealed partial class QuotaMonitor
     {
         _antigravity = null;
         _nextAntigravity = 0;
+        _antigravityLastPresent = false;
+        _antigravityAbsentMisses = 0;
         ResetAntigravityCliBackoff();
     }
 
@@ -98,8 +100,6 @@ public sealed partial class QuotaMonitor
         _antigravityCliFailures = 0;
         _antigravityNeedsSignIn = false;
         _antigravityCliAwaitKeyring = false;
-        _antigravityLastPresent = false;
-        _antigravityAbsentMisses = 0;
     }
 
     /// <summary>

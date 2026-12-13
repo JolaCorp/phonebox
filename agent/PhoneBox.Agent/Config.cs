@@ -638,7 +638,9 @@ public sealed class LanConfig
     public int Port { get; set; } = 8766;
     /// <summary>Extra private IPv4 addresses offered to paired phones before the detected ones (at most 6, see <see cref="Lan.MaxExtraHosts"/>).</summary>
     public List<string> ExtraHosts { get; set; } = [];
-    /// <summary>Shared secret issued after a successful QR claim. Empty = generate a new one (forces re-pairing).</summary>
+    /// <summary>Agent-only key for deriving installation-bound QR credentials. Never sent to a phone.</summary>
+    public string? PanelKey { get; set; }
+    /// <summary>Legacy shared key. Clearing it resets both kinds of panel credentials.</summary>
     public string? Token { get; set; }
     /// <summary>Separate key for the webhook API from other machines (push/notify/goto/refresh only). May appear in URLs.</summary>
     public string? WebhookToken { get; set; }
@@ -1870,7 +1872,13 @@ public sealed partial class ConfigStore(string path)
         if (string.IsNullOrWhiteSpace(c.Updates.Repo)) c.Updates.Repo = "ersinkoc/phonebox";
         c.Lan.Port = Math.Clamp(c.Lan.Port, 1024, 65535);
         c.Lan.ExtraHosts = Lan.NormalizeExtraHosts(c.Lan.ExtraHosts);
-        if (string.IsNullOrWhiteSpace(c.Lan.Token)) c.Lan.Token = NewToken();
+        if (string.IsNullOrWhiteSpace(c.Lan.Token))
+        {
+            c.Lan.Token = NewToken();
+            c.Lan.PanelKey = null;
+        }
+        if (string.IsNullOrWhiteSpace(c.Lan.PanelKey) || c.Lan.PanelKey == c.Lan.Token || c.Lan.PanelKey == c.Lan.WebhookToken)
+            c.Lan.PanelKey = NewToken();
         if (string.IsNullOrWhiteSpace(c.Lan.WebhookToken)) c.Lan.WebhookToken = NewToken();
         c.Night.Brightness = Math.Clamp(c.Night.Brightness, 0.01, 1);
         c.Night.Torch = c.Night.Torch?.Trim().ToLowerInvariant() switch { "flash" => "flash", "screen" => "screen", _ => "off" };
@@ -2370,7 +2378,7 @@ public sealed partial class ConfigStore(string path)
             var onDisk = JsonSerializer.Deserialize<AgentConfig>(File.ReadAllText(path), ReadOpts);
             var damagedIcons = (onDisk?.Pages ?? []).Any(p => p is not null && IconText.Repair(p.Icon) != p.Icon)
                 || (onDisk?.Shortcuts ?? []).Any(s => s is not null && IconText.Repair(s.Icon) != s.Icon);
-            if (!damagedIcons && onDisk?.Lan?.Token == c.Lan.Token && onDisk?.Lan?.WebhookToken == c.Lan.WebhookToken) return;
+            if (!damagedIcons && onDisk?.Lan?.PanelKey == c.Lan.PanelKey && onDisk?.Lan?.Token == c.Lan.Token && onDisk?.Lan?.WebhookToken == c.Lan.WebhookToken) return;
         }
         catch { }
         Save(JsonSerializer.Serialize(c, WriteOpts), version);

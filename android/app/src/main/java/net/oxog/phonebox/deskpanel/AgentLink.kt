@@ -815,6 +815,7 @@ class AgentLink(private val context: Context) {
                 c.requestMethod = "POST"
                 c.doOutput = true
                 c.setRequestProperty("Content-Type", "application/json")
+                c.setRequestProperty("X-PhoneBox-Device", deviceId)
                 c.setRequestProperty("X-PhoneBox-Model", deviceModel)
                 c.outputStream.use { it.write(JSONObject().put("code", link.code).toString().toByteArray()) }
                 when (c.responseCode) {

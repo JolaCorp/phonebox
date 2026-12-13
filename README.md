@@ -89,7 +89,9 @@ for each device. All panels can stay connected together. In **Phones**, use the 
 apart, name each panel and choose its pages. The arrow beside **Open on phone** lets you target specific devices.
 With no selection, all panels receive the page change.
 
-The panels share a pairing key. Regenerating it requires pairing every device again. USB, cellular, Ethernet and
+This build pairs each installation with its own credential. Disconnecting a phone leaves other individually
+paired devices online. Older apps using the shared key must pair again after a disconnect. Regenerating the
+Wi-Fi key resets every pairing. USB, cellular, Ethernet and
 Tailscale are unsupported for panel connections.
 
 ### 3. Make it yours

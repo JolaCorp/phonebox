@@ -2204,7 +2204,11 @@ public partial class Program
     {
         if (!cfg.Get().Lan.Enabled || lanCert is null || req.ContentLength is > 1024) return Results.StatusCode(StatusCodes.Status403Forbidden);
         var code = await PairingCodes.ReadClaimCodeAsync(req);
-        var lan = cfg.Get().Lan;
+        var settings = cfg.Get();
+        var lan = settings.Lan;
+        var id = req.Headers["X-PhoneBox-Device"].ToString();
+        if (id.Length > 0 && (!PhoneRegistry.IsValidId(id) || settings.IsPhoneBlocked(id)))
+            return Results.StatusCode(StatusCodes.Status403Forbidden);
         if (!lan.Enabled || code is null || !codes.Claim(code, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))
             return Results.StatusCode(StatusCodes.Status403Forbidden);
         log.LogInformation("phone paired over Wi-Fi ({Model})", req.Headers["X-PhoneBox-Model"].ToString());
@@ -2213,7 +2217,7 @@ public partial class Program
             enabled = true,
             pc = Environment.MachineName,
             port = lanPort,
-            token = lan.Token,
+            token = id.Length == 0 ? lan.Token : Lan.DeviceToken(lan, id),
             fingerprint = Lan.Fingerprint(lanCert),
             hosts = Lan.Addresses(),
             macs = WakeOnLan.LocalMacs(),

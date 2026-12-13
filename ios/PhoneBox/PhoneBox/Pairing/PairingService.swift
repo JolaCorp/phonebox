@@ -50,6 +50,7 @@ struct PairingService {
             request.httpMethod = "POST"
             request.timeoutInterval = 8
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(DeviceIdentity.deviceID, forHTTPHeaderField: "X-PhoneBox-Device")
             request.setValue(DeviceIdentity.model, forHTTPHeaderField: "X-PhoneBox-Model")
             request.setValue(DeviceIdentity.appVersion, forHTTPHeaderField: "X-PhoneBox-App")
             request.setValue("ios", forHTTPHeaderField: "X-PhoneBox-Platform")
