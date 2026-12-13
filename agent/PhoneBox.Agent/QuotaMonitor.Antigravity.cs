@@ -596,6 +596,9 @@ public sealed partial class QuotaMonitor
                 await Task.WhenAll(macOutTask, macErrTask).WaitAsync(runToken);
                 var outText = await macOutTask;
                 var errText = await macErrTask;
+                // Match the upstream runner when stderr contains login text alongside a valid reply (#1535).
+                if (AntigravityUsageLimits(outText) is not null)
+                    return new AntigravityUsageRun(false, new ToolProcess.Result(exitCode, outText, errText));
                 if (Volatile.Read(ref authDetected) != 0
                     || IsAntigravityAuthPrompt(outText)
                     || IsAntigravityAuthPrompt(errText, allowJson: true))
@@ -610,6 +613,10 @@ public sealed partial class QuotaMonitor
                 try { await Task.WhenAll(macOutTask, macErrTask).WaitAsync(TimeSpan.FromSeconds(5)); }
                 catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or IOException or ObjectDisposedException) { }
                 ct.ThrowIfCancellationRequested();
+                if (macOutTask.IsCompletedSuccessfully && AntigravityUsageLimits(macOutTask.Result) is not null)
+                    return new AntigravityUsageRun(false, new ToolProcess.Result(
+                        proc.ExitTask.IsCompletedSuccessfully ? proc.ExitTask.Result : -1,
+                        macOutTask.Result, macErrTask.IsCompletedSuccessfully ? macErrTask.Result : ""));
                 if (Volatile.Read(ref authDetected) != 0
                     || (macOutTask.IsCompletedSuccessfully && IsAntigravityAuthPrompt(macOutTask.Result))
                     || (macErrTask.IsCompletedSuccessfully && IsAntigravityAuthPrompt(macErrTask.Result, allowJson: true)))

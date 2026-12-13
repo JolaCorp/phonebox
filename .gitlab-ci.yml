@@ -11,7 +11,7 @@ default:
     - echo "$CI_COMMIT_SHA $CI_JOB_ID $CI_RUNNER_ID $(uname -sm)"
     # .NET named pipes must fit the Linux Unix socket path limit.
     - export TMPDIR="$HOME/Harness/$CI_JOB_ID" HOME="$CI_PROJECT_DIR/Harness"
-    - mkdir -p "$TMPDIR"
+    - mkdir -p "$HOME" "$TMPDIR"
     - trap 'rm -rf -- "$TMPDIR"' EXIT
     - git archive HEAD | tar -x -C "$HOME"
     - cd "$HOME"
