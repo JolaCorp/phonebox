@@ -30,6 +30,23 @@ public class SettingsSecretsTests
     }
 
     [Fact]
+    public void PanelKeyStaysOnTheAgentAcrossSettingsSaves()
+    {
+        var stored = Read(Full);
+        stored.Lan.PanelKey = "agent-only";
+        var settings = Json(stored);
+        SettingsSecrets.Redact(settings);
+        Assert.Null(settings["lan"]!["panelKey"]);
+        foreach (var replacement in new string?[] { null, "", "different" })
+        {
+            var proposed = Read(Full);
+            proposed.Lan.PanelKey = replacement;
+            Assert.True(SettingsSecrets.Keep(proposed, stored, Json(proposed).ToJsonString()));
+            Assert.Equal(stored.Lan.PanelKey, proposed.Lan.PanelKey);
+        }
+    }
+
+    [Fact]
     public void RedactLeavesNoSecretAndKeepsTheRest()
     {
         Assert.Contains("secret-10", Json(Read(Full)).ToJsonString());

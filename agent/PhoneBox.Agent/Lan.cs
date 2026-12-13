@@ -7,7 +7,7 @@ using System.Security.Cryptography.X509Certificates;
 namespace PhoneBox.Agent;
 
 /// <summary>
-/// Wi-Fi access. Each phone pairs with a one-time QR code: it receives the PC's addresses, a shared token and
+/// Wi-Fi access. Each phone pairs with a one-time QR code: it receives the PC's addresses, a device token and
 /// the SHA-256 fingerprint of a self-signed TLS certificate. Afterwards it talks HTTPS to the LAN port and
 /// trusts only that exact certificate (pinning), so nobody on the network can read or impersonate the agent.
 /// </summary>

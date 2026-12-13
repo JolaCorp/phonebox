@@ -495,9 +495,9 @@ b47da3d09583268d7bacef2d4375555313bf455af8a3ab16fd4d7ee95082826e  PhoneBoxAgent-
         }
     }
 
-    /// <summary>"Update now" with no phone on adb says why the app was not updated; the once-a-minute loop stays quiet.</summary>
+    /// <summary>"Update now" directs each Wi-Fi panel to its own update notice; the once-a-minute loop stays quiet.</summary>
     [Fact]
-    public async Task UpdateNowWithoutAPhoneOnAdbSaysWhy()
+    public async Task UpdateNowDirectsEachWifiPanelToItsNotice()
     {
         var dir = Path.Combine(Path.GetTempPath(), "pb-upd-nophone-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
@@ -527,7 +527,8 @@ b47da3d09583268d7bacef2d4375555313bf455af8a3ab16fd4d7ee95082826e  PhoneBoxAgent-
             Assert.Null(svc.Status().Error);
 
             await svc.ApplyAsync();
-            Assert.Contains("USB", svc.Status().Error);
+            Assert.Contains("each Wi-Fi panel", svc.Status().Error);
+            Assert.DoesNotContain("USB", svc.Status().Error);
             Assert.True(svc.Status().AppUpdate);
         }
         finally

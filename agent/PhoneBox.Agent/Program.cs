@@ -469,6 +469,7 @@ app.MapGet("/api/settings", (HttpRequest req, ConfigStore cfg, HttpResponse res)
 {
     var (config, version) = cfg.GetLive();
     var settings = JsonSerializer.SerializeToNode(config, ConfigStore.WriteOpts)!.AsObject();
+    settings["lan"]?.AsObject().Remove("panelKey");
     // Only a same-origin browser fetch from the desktop settings page gets the keys and tokens (see SettingsSecrets).
     if (!SettingsSecrets.IsSettingsPage(req.HttpContext.Connection.LocalPort == Port, req.Headers)) SettingsSecrets.Redact(settings);
     // the MQTT password is write-only for everyone, the desktop settings page included: it gets "passwordSet" instead
