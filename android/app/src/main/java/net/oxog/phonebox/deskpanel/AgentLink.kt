@@ -85,17 +85,52 @@ class AgentLink(private val context: Context) {
         pcs = list
         activeId = active
         val edit = prefs.edit().putString("pcs", JSONArray().apply { list.forEach { put(it.json()) } }.toString()).putString("active", active)
-        gone.forEach { edit.remove(manualKey(it)).remove(foundKey(it)) }
+        gone.forEach { edit.remove(manualKey(it)).remove(foundKey(it)).remove(lookKey(it)) }
         edit.apply()
     }
 
     internal fun activePc(): Pc? = pcs.firstOrNull { it.id == activeId } ?: pcs.firstOrNull()
     internal fun getPinnedFactory(pin: String): SSLSocketFactory = pinnedFactory(pin)
 
-    /** The paired computers for the panel: [{"id", "name", "active"}]. */
+    /** The paired computers for the panel: [{"id", "name", "active"}], with "icon" and "color" when set on this phone. */
     fun pcsJson(): String {
         val active = activePc()?.id
-        return JSONArray().apply { pcs.forEach { put(JSONObject().put("id", it.id).put("name", it.name).put("active", it.id == active)) } }.toString()
+        return JSONArray().apply {
+            pcs.forEach { pc ->
+                val o = JSONObject().put("id", pc.id).put("name", pc.name).put("active", pc.id == active)
+                look(pc.id)?.let { l -> lookIcon(l.optString("icon"))?.let { o.put("icon", it) }; lookColor(l.optString("color"))?.let { o.put("color", it) } }
+                put(o)
+            }
+        }.toString()
+    }
+
+    // ---------------------------------------------------------------- the icon and colour set on this phone (#340)
+    // Kept apart from the pairing, like the typed addresses, so a USB re-pairing (which rewrites the computer's entry)
+    // keeps them; they leave with the computer when it is forgotten.
+
+    private fun lookKey(id: String) = "look_$id"
+
+    private fun look(id: String): JSONObject? = prefs.getString(lookKey(id), null)?.let { runCatching { JSONObject(it) }.getOrNull() }
+
+    /** An emoji of at most 16 characters (a flag or a joined emoji takes several) with no control characters, else null. */
+    private fun lookIcon(raw: String?): String? = raw?.trim()?.takeIf { it.isNotEmpty() && it.length <= 16 && it.none(Char::isISOControl) }
+
+    /** A colour as lowercase `#rrggbb`, else null. */
+    private fun lookColor(raw: String?): String? = raw?.trim()?.takeIf { Regex("^#[0-9a-fA-F]{6}$").matches(it) }?.lowercase()
+
+    /**
+     * Sets the icon (an emoji) and colour (`#rrggbb`) shown for computer [id]; an empty or invalid value goes back to the
+     * default. False when that computer is no longer paired.
+     */
+    fun setLook(id: String, icon: String?, color: String?): Boolean = synchronized(pcsLock) {
+        if (closed || !stillPaired(id)) return false
+        val i = lookIcon(icon)
+        val c = lookColor(color)
+        val edit = prefs.edit()
+        if (i == null && c == null) edit.remove(lookKey(id))
+        else edit.putString(lookKey(id), JSONObject().apply { i?.let { put("icon", it) }; c?.let { put("color", it) } }.toString())
+        edit.apply()
+        return true
     }
 
     /** Makes another paired computer the one used over Wi-Fi. */
@@ -112,7 +147,7 @@ class AgentLink(private val context: Context) {
         val rest = pcs.filter { it.id != id }
         savePcs(rest, if (activeId == id) rest.firstOrNull()?.id else activeId)
         // also when this instance's list no longer had it (another instance forgot it first)
-        prefs.edit().remove(manualKey(id)).remove(foundKey(id)).apply()
+        prefs.edit().remove(manualKey(id)).remove(foundKey(id)).remove(lookKey(id)).apply()
         trackpadSocket.close()
     }
 
@@ -307,7 +342,7 @@ class AgentLink(private val context: Context) {
         ?.takeIf { it.isNotBlank() && it != "9774d56d682e549c" }
         ?: prefs.getString("installation_id", null)
         ?: java.util.UUID.randomUUID().toString().also { prefs.edit().putString("installation_id", it).apply() }
-    private val deviceId = MessageDigest.getInstance("SHA-256")
+    internal val deviceId = MessageDigest.getInstance("SHA-256")
         .digest(installationId.toByteArray())
         .take(6).joinToString("") { "%02x".format(it) }
     private val deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".filter { it in ' '..'~' }.trim().take(40)
@@ -516,7 +551,7 @@ class AgentLink(private val context: Context) {
         if (webViewInfo.isNotEmpty()) c.setRequestProperty("X-PhoneBox-WebView", webViewInfo)
         if (webViewEngine.isNotEmpty()) c.setRequestProperty("X-PhoneBox-WebView-Engine", webViewEngine)
         // A workflow or service restart can take longer than a state poll.
-        c.readTimeout = if (controlPost) 30000 else readTimeout
+        c.readTimeout = postReadTimeout(c.url.path, readTimeout, controlPost)
         c.useCaches = false
         if (method == "POST") {
             c.doOutput = true
@@ -853,8 +888,15 @@ class AgentLink(private val context: Context) {
         const val STREAM_READ_TIMEOUT = 8000
         /** A request without a deadline of its own: most answers take milliseconds. */
         const val REQUEST_READ_TIMEOUT = 4000
-        /** The longest wait a panel request can ask for (see [panelReadTimeout]). */
+        /** The longest wait an ordinary panel request can ask for (see [panelReadTimeout]). */
         const val MAX_REQUEST_READ_TIMEOUT = 20_000
+        /** Home Assistant voice requests give the widget 40 seconds to receive the complete response. */
+        const val VOICE_REQUEST_READ_TIMEOUT = 40_000
+
+        internal fun postReadTimeout(path: String, readTimeout: Int, controlPost: Boolean): Int {
+            val voice = path.substringBefore('?') == "/api/conversation/process"
+            return if (voice) readTimeout else if (controlPost) 30000 else readTimeout
+        }
 
         /**
          * The read timeout for a panel request: the deadline its `api()` call gives itself (X-PhoneBox-Timeout, in
@@ -906,8 +948,12 @@ class AgentLink(private val context: Context) {
         internal fun networkKey(links: List<LanLink>): String =
             links.map { "${it.address.hostAddress}/${it.prefixLength}" }.sorted().joinToString(",")
 
-        fun panelReadTimeout(header: String?): Int =
-            header?.trim()?.toIntOrNull()?.coerceIn(REQUEST_READ_TIMEOUT, MAX_REQUEST_READ_TIMEOUT) ?: REQUEST_READ_TIMEOUT
+        fun panelReadTimeout(header: String?, pathAndQuery: String? = null): Int {
+            val voice = pathAndQuery?.substringBefore('?') == "/api/conversation/process"
+            val maximum = if (voice) VOICE_REQUEST_READ_TIMEOUT else MAX_REQUEST_READ_TIMEOUT
+            return header?.trim()?.toIntOrNull()?.coerceIn(REQUEST_READ_TIMEOUT, maximum)
+                ?: if (voice) VOICE_REQUEST_READ_TIMEOUT else REQUEST_READ_TIMEOUT
+        }
         /** The paired computers' preferences. Each AgentLink reads them once, so the clipboard service watches them for changes. */
         const val PAIRING_PREFS = "pairing"
     }
@@ -1059,6 +1105,7 @@ class TrackpadSocket(private val link: AgentLink) {
                 writer.write("Connection: Upgrade\r\n")
                 writer.write("Sec-WebSocket-Key: $secKey\r\n")
                 writer.write("Sec-WebSocket-Version: 13\r\n")
+                writer.write("X-PhoneBox-Device: ${link.deviceId}\r\n")
                 writer.write("Authorization: Bearer $token\r\n\r\n")
                 writer.flush()
 

@@ -16,7 +16,10 @@ public sealed partial class QuotaMonitor
         "language_server_macos", "language_server_macos_arm", "language_server_linux",
         "language_server_windows_x64", "language_server_linux_x64", "language_server_linux_arm"
     ];
-    private static readonly HashSet<string> AntigravityProcessNameSet = new(AntigravityProcessNames, StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, int> AntigravityProcessOrder = AntigravityProcessNames
+        .Select((name, order) => (name, order))
+        .ToDictionary(x => x.name, x => x.order, StringComparer.OrdinalIgnoreCase);
+    private static readonly (string CanonicalName, int Pid)[] NoAntigravityProcessMatches = [];
 
     /// <summary>
     /// One loopback RPC candidate. Older servers answer plain HTTP on the port from their command line; newer ones serve
@@ -74,6 +77,12 @@ public sealed partial class QuotaMonitor
     private long _antigravityCliWaitMs = AntigravityCliRetryMs;
     private int _antigravityCliFailures;
     private bool _antigravityCliAwaitKeyring;
+    private bool _antigravityLastPresent;
+    private int _antigravityAbsentMisses;
+
+    internal bool AntigravityLastPresent => _antigravityLastPresent;
+    internal int AntigravityAbsentMisses { get => _antigravityAbsentMisses; set => _antigravityAbsentMisses = value; }
+    internal long NextAntigravityAt { get => _nextAntigravity; set => _nextAntigravity = value; }
 
     private void ResetAntigravityState()
     {
@@ -89,6 +98,8 @@ public sealed partial class QuotaMonitor
         _antigravityCliFailures = 0;
         _antigravityNeedsSignIn = false;
         _antigravityCliAwaitKeyring = false;
+        _antigravityLastPresent = false;
+        _antigravityAbsentMisses = 0;
     }
 
     /// <summary>
@@ -100,6 +111,7 @@ public sealed partial class QuotaMonitor
     {
         _nextAntigravity = 0;
         if (_antigravityCliFailedAt > now) _antigravityCliFailedAt = now;
+        _antigravityAbsentMisses = 0;
         if (_antigravityCliFailedAt > 0 && now - _antigravityCliFailedAt >= AntigravityCliRefreshCooldownMs)
             _antigravityCliFailedAt = 0;
     }
@@ -109,14 +121,31 @@ public sealed partial class QuotaMonitor
     /// </summary>
     /// <param name="ct">Cancellation token for async operations.</param>
     /// <returns><c>true</c> if quotas were successfully refreshed; otherwise, <c>false</c>.</returns>
-    private Task<bool> RefreshAntigravity(CancellationToken ct) => RefreshAntigravityOnceAsync(
-        () => FindAntigravityEndpoints(),
-        (eps, token) => ReadAntigravityAsync(Http, eps, token, LoopbackTlsHttp),
-        FindAntigravityCli,
-        async (cli, token) => await ReadAntigravityCliOutcomeAsync(cli, token, signedIn: await AntigravitySignedInHereAsync(token)),
-        static () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-        ct,
-        AntigravitySignedInHereAsync);
+    private Task<bool> RefreshAntigravity(CancellationToken ct)
+    {
+        string? cli = null;
+        var cliFound = false;
+        string? FindCliOnce()
+        {
+            if (!cliFound)
+            {
+                cli = FindAntigravityCli();
+                cliFound = true;
+            }
+            return cli;
+        }
+
+        return RefreshAntigravityOnceAsync(
+            () => FindAntigravityEndpoints(),
+            (eps, token) => ReadAntigravityAsync(Http, eps, token, LoopbackTlsHttp),
+            FindCliOnce,
+            async (path, token) => await ReadAntigravityCliOutcomeAsync(path, token, signedIn: await AntigravitySignedInHereAsync(token)),
+            static () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            ct, AntigravitySignedInHereAsync,
+            () => AntigravityInstalledHere(OperatingSystem.IsWindows(), OperatingSystem.IsMacOS(),
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Directory.Exists, FindCliOnce));
+    }
 
     internal async Task<bool> RefreshAntigravityOnceAsync(
         Func<IEnumerable<AntigravityEndpoint>> findEndpoints,
@@ -125,7 +154,8 @@ public sealed partial class QuotaMonitor
         Func<string, CancellationToken, Task<AntigravityCliRead>> readCli,
         Func<long> clock,
         CancellationToken ct,
-        Func<CancellationToken, Task<bool?>>? isSignedIn = null)
+        Func<CancellationToken, Task<bool?>>? isSignedIn = null,
+        Func<bool>? isInstalled = null)
     {
         if (!IsAntigravityEnabled())
         {
@@ -134,6 +164,7 @@ public sealed partial class QuotaMonitor
         }
 
         var endpoints = findEndpoints().Distinct().Take(8).ToArray();
+        _antigravityLastPresent = endpoints.Length > 0;
         var provider = endpoints.Length > 0 ? await readEndpoints(endpoints, ct) : null;
         if (!IsAntigravityEnabled())
         {
@@ -148,6 +179,7 @@ public sealed partial class QuotaMonitor
         }
 
         var cli = findCli();
+        _antigravityLastPresent = endpoints.Length > 0 || cli is not null || isInstalled?.Invoke() == true;
         if (cli is null)
         {
             ResetAntigravityCliBackoff();
@@ -268,6 +300,22 @@ public sealed partial class QuotaMonitor
     /// <summary>Minimum gap before a manual /api/refresh may retry a failed CLI read.</summary>
     internal const long AntigravityCliRefreshCooldownMs = 60_000;
 
+    internal const long AntigravityMaxBackoffMs = 5 * 60_000;
+
+    /// <summary>Polls normally while Antigravity is present, but progressively backs off discovery when it is absent.</summary>
+    internal static long NextAntigravityDelayMs(bool ok, bool present, ref int absentMisses)
+    {
+        if (ok || present)
+        {
+            absentMisses = 0;
+            return ok ? 60_000 : 30_000;
+        }
+        var miss = Math.Clamp(absentMisses, 0, 4);
+        var delay = Math.Min(AntigravityMaxBackoffMs, 30_000L << miss);
+        absentMisses = Math.Min(4, miss + 1);
+        return delay;
+    }
+
     /// <summary>Whether the CLI may run now: never failed, or failed at least <see cref="AntigravityCliRetryMs"/> ago.</summary>
     internal static bool AntigravityCliDue(long failedAt, long now) => AntigravityCliDue(failedAt, now, AntigravityCliRetryMs);
 
@@ -293,6 +341,23 @@ public sealed partial class QuotaMonitor
             if (!windows) yield return Path.Combine(home, ".local", "bin", "agy");
         }
         if (windows && localAppData.Length > 0) yield return Path.Combine(localAppData, "agy", "bin", "agy.exe");
+    }
+
+    /// <summary>Whether the CLI, IDE, or CLI data directory is installed on this computer.</summary>
+    internal static bool AntigravityInstalledHere(bool windows, bool macOs, string home, string localAppData,
+        Func<string, bool> dirExists, Func<string?> findCli)
+    {
+        if (findCli() is not null) return true;
+        if (!string.IsNullOrWhiteSpace(home))
+        {
+            if (dirExists(Path.Combine(home, ".gemini", "antigravity"))
+                || dirExists(Path.Combine(home, ".gemini", "antigravity-cli"))) return true;
+            if (macOs && dirExists(Path.Combine(home, "Applications", "Antigravity.app"))) return true;
+        }
+        if (macOs && dirExists("/Applications/Antigravity.app")) return true;
+        return windows && !string.IsNullOrWhiteSpace(localAppData)
+            && (dirExists(Path.Combine(localAppData, "Programs", "Antigravity"))
+                || dirExists(Path.Combine(localAppData, "Antigravity")));
     }
 
     /// <summary>True when agy printed an interactive sign-in prompt instead of structured JSON output.</summary>
@@ -457,11 +522,14 @@ public sealed partial class QuotaMonitor
             result = usageRun.Result;
         }
         else
-        {
             result = await run(usageStart, TimeSpan.FromSeconds(20), ct);
-            if (IsAntigravityAuthPrompt(result.Output) || IsAntigravityAuthPrompt(result.Error, allowJson: true))
-                return new AntigravityCliRead(AntigravityCliOutcome.AuthRequired, null);
-        }
+
+        // A valid usage reply wins over sign-in wording elsewhere in the run (#1535).
+        if (AntigravityUsageLimits(result.Output) is { } usage)
+            return new AntigravityCliRead(AntigravityCliOutcome.Ok, new QuotaProvider("antigravity", "Antigravity", "Antigravity", usage,
+                null, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), null));
+        if (IsAntigravityAuthPrompt(result.Output) || IsAntigravityAuthPrompt(result.Error, allowJson: true))
+            return new AntigravityCliRead(AntigravityCliOutcome.AuthRequired, null);
 
         if (result.ExitCode != 0)
             return new AntigravityCliRead(
@@ -478,11 +546,23 @@ public sealed partial class QuotaMonitor
                     ? AntigravityCliOutcome.AuthRequired
                     : AntigravityCliOutcome.Unavailable,
                 null);
-        var limits = ParseAntigravityLimits(doc.RootElement);
-        return limits.Count == 0
-            ? new AntigravityCliRead(AntigravityCliOutcome.Unavailable, null)
-            : new AntigravityCliRead(AntigravityCliOutcome.Ok, new QuotaProvider("antigravity", "Antigravity", "Antigravity", limits,
-                null, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), null));
+        // a usage reply without a quota in use (none, or all paused)
+        return new AntigravityCliRead(AntigravityCliOutcome.Unavailable, null);
+    }
+
+    /// <summary>The limits of a successful structured usage reply, or null when the text is not one.</summary>
+    internal static List<QuotaLimit>? AntigravityUsageLimits(string? output)
+    {
+        if (string.IsNullOrWhiteSpace(output) || output.Length > 1 << 20 || !output.TrimStart().StartsWith('{')) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(output);
+            if (Str(doc.RootElement, "status") != "SUCCESS" || Str(AntigravityProp(doc.RootElement, "command"), "name") != "usage")
+                return null;
+            var limits = ParseAntigravityLimits(doc.RootElement);
+            return limits.Count > 0 ? limits : null;
+        }
+        catch (JsonException) { return null; }
     }
 
     /// <summary>
@@ -502,6 +582,7 @@ public sealed partial class QuotaMonitor
         using var runCts = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
         var runToken = runCts.Token;
         var authDetected = 0;
+        var stdoutIsJson = 0;
 
 #if !WINDOWS
         if (OperatingSystem.IsMacOS())
@@ -550,6 +631,9 @@ public sealed partial class QuotaMonitor
             await Task.WhenAll(outTask, errTask).WaitAsync(runToken);
             var outText = await outTask;
             var errText = await errTask;
+            // agy may still print sign-in wording on stderr while stdout holds a valid usage reply: the reply wins (#1535)
+            if (AntigravityUsageLimits(outText) is not null)
+                return new AntigravityUsageRun(AuthRequired: false, new ToolProcess.Result(process.ExitCode, outText, errText));
             if (Volatile.Read(ref authDetected) != 0
                 || IsAntigravityAuthPrompt(outText)
                 || IsAntigravityAuthPrompt(errText, allowJson: true))
@@ -565,6 +649,13 @@ public sealed partial class QuotaMonitor
             try { await Task.WhenAll(outTask, errTask).WaitAsync(TimeSpan.FromSeconds(5)); }
             catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or IOException or ObjectDisposedException) { }
             ct.ThrowIfCancellationRequested();
+            if (outTask.IsCompletedSuccessfully && AntigravityUsageLimits(outTask.Result) is not null)
+            {
+                var exitCode = -1;
+                try { if (process.HasExited) exitCode = process.ExitCode; }
+                catch (InvalidOperationException) { }
+                return new AntigravityUsageRun(AuthRequired: false, new ToolProcess.Result(exitCode, outTask.Result, errTask.IsCompletedSuccessfully ? errTask.Result : ""));
+            }
             if (Volatile.Read(ref authDetected) != 0
                 || (outTask.IsCompletedSuccessfully && IsAntigravityAuthPrompt(outTask.Result))
                 || (errTask.IsCompletedSuccessfully && IsAntigravityAuthPrompt(errTask.Result, allowJson: true)))
@@ -591,11 +682,13 @@ public sealed partial class QuotaMonitor
                 {
                     var trimmed = chunk.TrimStart();
                     if (trimmed.Length > 0) isJsonStdout = trimmed[0] == '{';
+                    if (isJsonStdout == true) Interlocked.Exchange(ref stdoutIsJson, 1);
                 }
                 if (Volatile.Read(ref authDetected) == 0 && (allowJson || isJsonStdout != true))
                 {
                     var window = tail + chunk;
-                    if (IsAntigravityAuthPrompt(window, allowJson: true))
+                    // once stdout is a JSON reply, sign-in wording on stderr is left to the reply (#1535)
+                    if (IsAntigravityAuthPrompt(window, allowJson: true) && Volatile.Read(ref stdoutIsJson) == 0)
                     {
                         Interlocked.Exchange(ref authDetected, 1);
                         try { runCts.Cancel(); } catch (ObjectDisposedException) { }
@@ -693,14 +786,15 @@ public sealed partial class QuotaMonitor
         if (groups.ValueKind != JsonValueKind.Array)
             return list;
 
-        var groupCount = groups.GetArrayLength();
         foreach (var g in groups.EnumerateArray())
         {
             var groupName = Str(g, "displayName") ?? Str(g, "name") ?? "";
             var isGemini = groupName.Contains("Gemini", StringComparison.OrdinalIgnoreCase);
             var isClaudeOrGpt = groupName.Contains("Claude", StringComparison.OrdinalIgnoreCase)
                 || groupName.Contains("GPT", StringComparison.OrdinalIgnoreCase);
-            var groupPrefix = isGemini ? "Gemini" : isClaudeOrGpt ? "Claude/GPT" : groupName;
+            // Always named, even when it is the only group: a lone "Weekly 100 %" read as all Antigravity quota used up
+            // while the agy CLI only reports the Claude/GPT group (#1535).
+            var groupPrefix = isGemini ? "Gemini" : isClaudeOrGpt ? "Claude/GPT" : groupName.Trim();
 
             var buckets = AntigravityProp(g, "buckets");
             if (buckets.ValueKind != JsonValueKind.Array)
@@ -708,6 +802,9 @@ public sealed partial class QuotaMonitor
 
             foreach (var b in buckets.EnumerateArray())
             {
+                // A paused bucket (agy marks the 5-hour one disabled while the weekly limit is reached) is not a quota
+                // in use: neither 0 % nor 100 % would be true, so it is left out (#1535).
+                if (AntigravityProp(b, "disabled") is { ValueKind: JsonValueKind.True }) continue;
                 var bucketId = Str(b, "bucketId") ?? Str(b, "id") ?? "";
                 var window = Str(b, "window") ?? "";
                 var is5h = window == "5h" || bucketId.Contains("5h", StringComparison.OrdinalIgnoreCase);
@@ -717,12 +814,12 @@ public sealed partial class QuotaMonitor
                 long? windowSec;
                 if (is5h)
                 {
-                    label = groupCount > 1 ? $"5-hour ({groupPrefix})" : "5-hour session";
+                    label = groupPrefix.Length > 0 ? $"5-hour ({groupPrefix})" : "5-hour session";
                     windowSec = 5 * 3600L;
                 }
                 else if (isWeekly)
                 {
-                    label = groupCount > 1 ? $"Weekly ({groupPrefix})" : "Weekly";
+                    label = groupPrefix.Length > 0 ? $"Weekly ({groupPrefix})" : "Weekly";
                     windowSec = 7 * 86400L;
                 }
                 else
@@ -861,32 +958,53 @@ public sealed partial class QuotaMonitor
         }
     }
 
+    /// <summary>Matches one process snapshot to canonical Antigravity names in discovery priority order.</summary>
+    internal static IEnumerable<(string CanonicalName, int Pid)> MatchAntigravityProcesses(
+        IEnumerable<(int Pid, string ProcessName)> processes)
+    {
+        List<(string CanonicalName, int Pid)>? matches = null;
+        HashSet<(int Order, int Pid)>? seen = null;
+        foreach (var (pid, processName) in processes)
+        {
+            if (!AntigravityProcessOrder.TryGetValue(processName, out var order)) continue;
+            seen ??= [];
+            if (!seen.Add((order, pid))) continue;
+            matches ??= [];
+            var at = matches.Count;
+            while (at > 0 && AntigravityProcessOrder[matches[at - 1].CanonicalName] > order) at--;
+            matches.Insert(at, (AntigravityProcessNames[order], pid));
+        }
+        return matches is not null ? matches : NoAntigravityProcessMatches;
+    }
+
     private static IEnumerable<(string Name, int Pid, string CommandLine)> ReadAllAntigravityCommands()
     {
         Process[] procs;
         try { procs = Process.GetProcesses(); }
         catch { yield break; }
-        var buckets = new Dictionary<string, List<(int Pid, string Cmd)>>(StringComparer.OrdinalIgnoreCase);
+        IEnumerable<(string CanonicalName, int Pid)> matches;
         try
+        {
+            matches = MatchAntigravityProcesses(ProcessNames());
+        }
+        finally { foreach (var p in procs) p.Dispose(); }
+        foreach (var (name, pid) in matches)
+        {
+            string? cmd = null;
+            try { cmd = GetCommandLine(pid); } catch { }
+            if (!string.IsNullOrEmpty(cmd)) yield return (name, pid, cmd);
+        }
+
+        IEnumerable<(int Pid, string ProcessName)> ProcessNames()
         {
             foreach (var p in procs)
             {
-                string procName;
-                try { procName = p.ProcessName; } catch { continue; }
-                if (!AntigravityProcessNameSet.Contains(procName)) continue;
-                string? cmd = null;
-                try { cmd = GetCommandLine(p.Id); } catch { }
-                if (string.IsNullOrEmpty(cmd)) continue;
-                if (!buckets.TryGetValue(procName, out var list))
-                    buckets[procName] = list = [];
-                list.Add((p.Id, cmd));
+                (int Pid, string ProcessName) process;
+                try { process = (p.Id, p.ProcessName); }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { continue; }
+                yield return process;
             }
         }
-        finally { foreach (var p in procs) p.Dispose(); }
-        foreach (var name in AntigravityProcessNames)
-            if (buckets.TryGetValue(name, out var list))
-                foreach (var item in list)
-                    yield return (name, item.Pid, item.Cmd);
     }
 
     /// <summary>

@@ -16,19 +16,30 @@ public static class PhoneRegistry
     private static readonly ConcurrentDictionary<string, string?> Warned = new();
     private static readonly Lock WarningGate = new();
 
+    public static bool IsValidId(string? id) =>
+        !string.IsNullOrWhiteSpace(id) && id.Length <= 32 && id.All(char.IsAsciiLetterOrDigit);
+
+    public static bool Remove(string id)
+    {
+        var removed = Seen.TryRemove(id, out _);
+        Warned.TryRemove(id, out _);
+        return removed;
+    }
+
     public static string? Touch(string? id, string? model, string via, string? webView = null, string? engine = null, string? appVersion = null)
     {
-        if (string.IsNullOrWhiteSpace(id) || id.Length > 32 || !id.All(char.IsAsciiLetterOrDigit)) return null;
+        if (!IsValidId(id)) return null;
+        var deviceId = id!;
         model = string.IsNullOrWhiteSpace(model) ? "Android phone" : new string(model.Where(c => c >= ' ' && c <= '~').Take(40).ToArray());
         var normalized = WebViewDoctor.Normalize(webView);
         var major = WebViewDoctor.EngineMajor(engine);
-        var current = new PhoneSeen(id, model, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), via, normalized, Engine: major, AppVersion: appVersion);
-        Seen.AddOrUpdate(id, current, (_, previous) => current with { Viewport = previous.Viewport, AppVersion = appVersion ?? previous.AppVersion, LastSeen = Math.Max(previous.LastSeen, current.LastSeen) });
+        var current = new PhoneSeen(deviceId, model, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), via, normalized, Engine: major, AppVersion: appVersion);
+        Seen.AddOrUpdate(deviceId, current, (_, previous) => current with { Viewport = previous.Viewport, AppVersion = appVersion ?? previous.AppVersion, LastSeen = Math.Max(previous.LastSeen, current.LastSeen) });
         var problem = WebViewDoctor.Diagnose(normalized, model, major);
         lock (WarningGate)
         {
-            var prev = Warned.TryGetValue(id, out var old) ? old : null;
-            Warned[id] = problem;
+            var prev = Warned.TryGetValue(deviceId, out var old) ? old : null;
+            Warned[deviceId] = problem;
             return problem != prev ? problem : null;
         }
     }

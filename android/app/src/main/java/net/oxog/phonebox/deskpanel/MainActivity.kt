@@ -58,6 +58,7 @@ import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.Future
 import java.util.Locale
 
 /**
@@ -86,8 +87,35 @@ class MainActivity : Activity(), SensorEventListener {
     // Set first in onDestroy: dictation and stream callbacks already queued on the UI thread then skip the destroyed WebView.
     @Volatile private var destroyed = false
     private val dictation by lazy { Dictation(this) { script -> if (!destroyed) web.evaluateJavascript(script, null) } }
+    private val haVoiceTtsLazy = lazy {
+        HaVoiceTts(this) { active ->
+            runOnUiThread {
+                if (!destroyed) web.evaluateJavascript("window.onHaVoiceSpeechChanged && window.onHaVoiceSpeechChanged($active)", null)
+            }
+        }
+    }
+    private val haVoiceTts by haVoiceTtsLazy
     private lateinit var link: AgentLink
     private lateinit var stream: AgentStream
+    private val haVoiceRequestGate = Any()
+    private val haVoiceRequests = mutableMapOf<Int, Future<*>>()
+    private val haVoiceExecutor = Executors.newCachedThreadPool { r ->
+        Thread(r, "ha-voice-request").apply { isDaemon = true }
+    }
+
+    private fun cancelHaVoiceRequest(requestId: Int) {
+        if (requestId <= 0) return
+        synchronized(haVoiceRequestGate) {
+            haVoiceRequests.remove(requestId)?.cancel(true)
+        }
+    }
+
+    private fun cancelHaVoiceRequests() {
+        synchronized(haVoiceRequestGate) {
+            haVoiceRequests.values.forEach { it.cancel(true) }
+            haVoiceRequests.clear()
+        }
+    }
     @Volatile private var resumed = false
     @Volatile private var volumeKeysFlipPages = true
     private val sensors by lazy { getSystemService(Context.SENSOR_SERVICE) as SensorManager? }
@@ -593,7 +621,10 @@ class MainActivity : Activity(), SensorEventListener {
             // never runs in iframes), and only when it shows the panel. Bridge calls before it arrives get nothing.
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) = giveKey(view, url)
             override fun onPageFinished(view: WebView, url: String?) {
-                if (storageMove != 0) moveStorageStep(view, url) else giveKey(view, url)
+                if (storageMove != 0) moveStorageStep(view, url) else {
+                    giveKey(view, url)
+                    notifySystemTheme(view) // without document-start scripts the first question came before the key
+                }
             }
 
             // The renderer process is gone (crashed or killed for memory): this WebView cannot be used again, and
@@ -606,7 +637,7 @@ class MainActivity : Activity(), SensorEventListener {
         }
         if (documentStartKey)
             WebViewCompat.addDocumentStartJavaScript(panel, panelBootstrap(), setOf(PANEL_ORIGIN))
-           
+
         // The web content draws its own directional focus indicators.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             panel.setDefaultFocusHighlightEnabled(false)
@@ -775,7 +806,7 @@ class MainActivity : Activity(), SensorEventListener {
         val path = req.url.encodedPath!!.removePrefix("/agent")
         val query = req.url.encodedQuery?.let { "?$it" } ?: ""
         val wait = req.requestHeaders.entries.firstOrNull { it.key.equals(TIMEOUT_HEADER, ignoreCase = true) }?.value
-        val r = link.request(req.method, path + query, AgentLink.panelReadTimeout(wait))
+        val r = link.request(req.method, path + query, AgentLink.panelReadTimeout(wait, path + query))
         if (r.code < 400) markHostAnswer()
         val ct = r.contentType ?: "application/octet-stream"
         val mime = ct.substringBefore(';').trim()
@@ -937,6 +968,14 @@ class MainActivity : Activity(), SensorEventListener {
         } catch (_: Throwable) {}
     }
 
+    // The manifest keeps the activity alive across uiMode changes, so the panel has to be told to ask again.
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (!destroyed && hasWeb) notifySystemTheme(web)
+    }
+
+    private fun notifySystemTheme(view: WebView) = view.evaluateJavascript("window.onAndroidTheme && window.onAndroidTheme()", null)
+
     override fun onResume() {
         super.onResume()
         ClipboardService.sync(applicationContext) // Phone bridge: starts, stops or reconnects it to match the switch
@@ -953,6 +992,7 @@ class MainActivity : Activity(), SensorEventListener {
         standbyDismissKeyguard()
         web.onResume()
         web.evaluateJavascript("window.onAppPause && window.onAppPause(false)", null) // the panel catches up at once
+        notifySystemTheme(web) // the phone's light/dark setting may have changed meanwhile
         link.searchesAutomatically = true // the automatic Wi-Fi search runs from here only, while the panel is on screen
         stream.start()
         // the phone's own music for the Now playing widget: told about every change while the panel is on screen, and
@@ -985,9 +1025,11 @@ class MainActivity : Activity(), SensorEventListener {
             torch.set(false)
         }
         releaseScreenWakeLock()
+        cancelHaVoiceRequests()
         link.searchesAutomatically = false
         PhoneMediaMonitor.onChange = null
         dictation.cancel(0) // the microphone is never left open behind another app or a dark screen
+        if (haVoiceTtsLazy.isInitialized()) haVoiceTts.stop()
         sensors?.unregisterListener(this)
         sensorHandler.removeCallbacks(lightFlush)
         stream.stop()
@@ -1002,6 +1044,8 @@ class MainActivity : Activity(), SensorEventListener {
     override fun onDestroy() {
         destroyed = true
         resumed = false
+        cancelHaVoiceRequests()
+        haVoiceExecutor.shutdownNow()
         PhoneMediaMonitor.onChange = null
         standbyDestroyed = true
         releaseScreenWakeLock()
@@ -1012,6 +1056,7 @@ class MainActivity : Activity(), SensorEventListener {
         standbyProbes.shutdownNow()
         fdChecks.shutdownNow()
         dictation.cancel(0)
+        if (haVoiceTtsLazy.isInitialized()) haVoiceTts.destroy()
         if (phoneAppsLazy.isInitialized()) phoneApps.close()
         if (appUpdateLazy.isInitialized()) { AppUpdate.onState = null; appUpdateLazy.value.close() }
         sensors?.unregisterListener(this)
@@ -1195,6 +1240,18 @@ class MainActivity : Activity(), SensorEventListener {
         fun phoneMediaControl(key: String, action: String, ms: Double): Boolean =
             ok(key) && phoneMediaOn() && PhoneMediaMonitor.control(action, if (ms.isFinite()) ms.toLong() else 0L)
 
+        /** The play queue the phone's music app publishes for the shown song (the Phone queue widget), or "null" with the switch off. */
+        @JavascriptInterface
+        fun phoneQueue(key: String): String = if (ok(key) && phoneMediaOn()) PhoneMediaMonitor.queue() else "null"
+
+        /** Plays track [id] of that queue. The id comes as a string because a JavaScript number cannot hold every Long. */
+        @JavascriptInterface
+        fun phoneQueuePlay(key: String, id: String): Boolean {
+            if (!ok(key) || !phoneMediaOn()) return false
+            val queueId = PhoneMediaModel.queueId(id) ?: return false
+            return PhoneMediaMonitor.playQueued(queueId)
+        }
+
         @JavascriptInterface
         fun trackpad(key: String, type: String, dx: Float, dy: Float, delta: Float) {
             if (!ok(key) || type !in validTrackpadTypes) return
@@ -1248,11 +1305,27 @@ class MainActivity : Activity(), SensorEventListener {
         @JavascriptInterface
         fun buzz(key: String, pattern: String) {
             if (!ok(key)) return
+            vibratePattern(pattern, 0)
+        }
+
+        @JavascriptInterface
+        fun buzzAtStrength(key: String, pattern: String, percent: Int) {
+            if (!ok(key) || percent !in 1..100) return
+            vibratePattern(pattern, percent)
+        }
+
+        private fun vibratePattern(pattern: String, percent: Int) {
             val v = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator? ?: return
             val timings = pattern.split(',').mapNotNull { it.trim().toLongOrNull() }.toLongArray()
             if (!v.hasVibrator() || timings.isEmpty()) return
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) v.vibrate(VibrationEffect.createWaveform(timings, -1))
-            else @Suppress("DEPRECATION") v.vibrate(timings, -1)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val effect = if (percent > 0 && v.hasAmplitudeControl()) {
+                    val amplitude = (percent * 255 + 50) / 100
+                    val levels = IntArray(timings.size) { i -> if (i % 2 == 0) 0 else amplitude }
+                    VibrationEffect.createWaveform(timings, levels, -1)
+                } else VibrationEffect.createWaveform(timings, -1)
+                v.vibrate(effect)
+            } else @Suppress("DEPRECATION") v.vibrate(timings, -1)
         }
 
         @JavascriptInterface
@@ -1318,6 +1391,16 @@ class MainActivity : Activity(), SensorEventListener {
         fun openBridge(key: String) {
             if (!ok(key)) return
             runOnUiThread { startActivity(Intent(this@MainActivity, BridgeActivity::class.java)) }
+        }
+
+        /** The panel's overview button on Windows, Linux or offline: opens only the phone's own music setting. */
+        @JavascriptInterface
+        fun openPhoneMedia(key: String) {
+            if (!ok(key)) return
+            runOnUiThread {
+                startActivity(Intent(this@MainActivity, BridgeActivity::class.java)
+                    .putExtra(BridgeActivity.EXTRA_MEDIA_ONLY, true))
+            }
         }
 
         /**
@@ -1392,6 +1475,10 @@ class MainActivity : Activity(), SensorEventListener {
         @JavascriptInterface
         fun pcs(key: String): String = if (ok(key)) link.pcsJson() else "[]"
 
+        /** Sets the icon and colour this phone shows for a paired computer; empty values go back to the default. */
+        @JavascriptInterface
+        fun setPcLook(key: String, id: String, icon: String, color: String): Boolean = ok(key) && link.setLook(id, icon, color)
+
         /** Opens the connection settings: the computer's address on this network, typed or searched for. */
         @JavascriptInterface
         fun connectionSettings(key: String) {
@@ -1459,6 +1546,17 @@ class MainActivity : Activity(), SensorEventListener {
                 packageManager.setComponentEnabledSetting(alias, want, PackageManager.DONT_KILL_APP)
         }
 
+        /**
+         * The phone's light/dark setting as "light" or "dark". The panel's "Follow system" theme asks here because the
+         * WebView's prefers-color-scheme follows this activity's theme, which is always dark.
+         */
+        @JavascriptInterface
+        fun systemTheme(key: String): String = when {
+            !ok(key) -> ""
+            resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_NO -> "light"
+            else -> "dark"
+        }
+
         @JavascriptInterface
         fun version(key: String): String = if (ok(key)) packageManager.getPackageInfo(packageName, 0).versionName ?: "" else ""
 
@@ -1479,6 +1577,86 @@ class MainActivity : Activity(), SensorEventListener {
 
         @JavascriptInterface
         fun cancelListening(key: String, id: Int) { if (ok(key) && id > 0) dictation.cancel(id) }
+
+        /**
+         * Starts a feature-only JSON POST for the Home Assistant voice widget and returns immediately.
+         * The result is delivered back to the panel with a unique request id after network I/O completes.
+         */
+        @JavascriptInterface
+        fun postHaVoice(key: String, requestId: Int, pathAndQuery: String, body: String, timeout: Int): Boolean {
+            if (!ok(key) || destroyed || !resumed ||
+                !HaVoiceRequest.accepted(requestId, pathAndQuery, body, timeout)) return false
+
+            return try {
+                synchronized(haVoiceRequestGate) {
+                    val future = haVoiceExecutor.submit {
+                        try {
+                            val reply = link.request(
+                                "POST",
+                                pathAndQuery,
+                                body.toByteArray(Charsets.UTF_8),
+                                "application/json",
+                                timeout,
+                            )
+                            val text = try {
+                                reply.body.bufferedReader(Charsets.UTF_8).use { it.readText().take(64 * 1024) }
+                            } catch (_: Exception) {
+                                ""
+                            }
+
+                            val deliver = synchronized(haVoiceRequestGate) {
+                                haVoiceRequests.remove(requestId) != null
+                            }
+                            if (deliver && !destroyed && resumed) {
+                                val script = HaVoiceRequest.resultScript(requestId, reply.code, text)
+                                runOnUiThread {
+                                    if (!destroyed && resumed && hasWeb)
+                                        web.evaluateJavascript(script, null)
+                                }
+                            }
+                        } catch (_: Exception) {
+                            val deliver = synchronized(haVoiceRequestGate) {
+                                haVoiceRequests.remove(requestId) != null
+                            }
+                            if (deliver && !destroyed && resumed) {
+                                val script = HaVoiceRequest.resultScript(requestId, 0, "")
+                                runOnUiThread {
+                                    if (!destroyed && resumed && hasWeb)
+                                        web.evaluateJavascript(script, null)
+                                }
+                            }
+                        }
+                    }
+                    haVoiceRequests[requestId] = future
+                }
+                true
+            } catch (_: RejectedExecutionException) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun cancelHaVoice(key: String, requestId: Int) {
+            if (ok(key)) cancelHaVoiceRequest(requestId)
+        }
+
+        /** Optional TTS for the Home Assistant voice widget. No text is stored or logged. */
+        @JavascriptInterface
+        fun speakHaVoice(key: String, text: String, lang: String): Boolean {
+            if (!ok(key) || destroyed || !resumed) return false
+            runOnUiThread {
+                if (ok(key) && !destroyed && resumed)
+                    haVoiceTts.speak(text, lang.take(20).filter { it.isLetterOrDigit() || it == '-' })
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun stopHaVoice(key: String) {
+            runOnUiThread {
+                if (ok(key) && haVoiceTtsLazy.isInitialized()) haVoiceTts.stop()
+            }
+        }
 
         /**
          * The phone's launcher apps as [{id, name, iconVersion}], or "null" while the first list is being read (the page

@@ -27,6 +27,32 @@ class PanelReadTimeoutTest {
     }
 
     @Test
+    fun onlyTheHomeAssistantVoiceRouteGetsTheFortySecondDeadline() {
+        assertEquals(
+            AgentLink.VOICE_REQUEST_READ_TIMEOUT,
+            AgentLink.panelReadTimeout("600000", "/api/conversation/process?text=hello")
+        )
+        assertEquals(
+            AgentLink.MAX_REQUEST_READ_TIMEOUT,
+            AgentLink.panelReadTimeout("600000", "/api/state")
+        )
+        assertEquals(
+            AgentLink.VOICE_REQUEST_READ_TIMEOUT,
+            AgentLink.panelReadTimeout(null, "/api/conversation/process")
+        )
+    }
+
+    @Test
+    fun voicePostsKeepTheirReadTimeoutButRegularPostsRetainTheirExistingDeadline() {
+        assertEquals(
+            AgentLink.VOICE_REQUEST_READ_TIMEOUT,
+            AgentLink.postReadTimeout("/api/conversation/process", AgentLink.VOICE_REQUEST_READ_TIMEOUT, true)
+        )
+        assertEquals(30000, AgentLink.postReadTimeout("/api/state", 20000, true))
+        assertEquals(15000, AgentLink.postReadTimeout("/api/state", 15000, false))
+    }
+
+    @Test
     fun pairingOnlyAcceptsPrivateWifiAddresses() {
         assertEquals(true, AgentLink.PairLink.isLocalAddress("192.168.1.20"))
         assertEquals(false, AgentLink.PairLink.isLocalAddress("100.64.0.1"))

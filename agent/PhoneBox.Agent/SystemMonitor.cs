@@ -60,6 +60,33 @@ public sealed partial class SystemMonitor(ILogger<SystemMonitor> log, ConfigStor
 
     public PcSnapshot? Snapshot() => _snap;
 
+    // Environment.TickCount64 when a panel last read a sample; far enough back to read as "never" without overflowing
+    private long _lastRead = long.MinValue / 2;
+
+    /// <summary>The latest sample for a panel (the phone's state, the editor's live preview). Unlike <see cref="Snapshot"/>,
+    /// which the rules read, it counts as the GPU being read: nvidia-smi runs only while a panel reads it (#1474).</summary>
+    public PcSnapshot? Read()
+    {
+        Volatile.Write(ref _lastRead, Environment.TickCount64);
+        return _snap;
+    }
+
+    /// <summary>
+    /// Widget types that can show the computer's temperatures (directly, in the CPU line's subtitle or a chart's history):
+    /// the stat, gauge and chart metrics, Meters, GPU, the Pet that reacts to the computer, and Custom HTML, which gets the
+    /// whole state. Anything else on the panel never reads them.
+    /// </summary>
+    internal static readonly HashSet<string> TempWidgetTypes = ["stat", "gauge", "chart", "meters", "gpu", "pet", "html"];
+
+    /// <summary>Whether a temperature is wanted at full rate: an enabled page shows a widget that can show it, or an enabled
+    /// rule watches the CPU temperature.</summary>
+    internal static bool TempWanted(AgentConfig cfg) =>
+        cfg.Rules.Any(r => r.Enabled && r.Uses("cpu-temp-above"))
+        || cfg.Widgets(enabledPagesOnly: true).Any(w => TempWidgetTypes.Contains(w.Type));
+
+    internal bool PanelReading =>
+        Environment.TickCount64 - Volatile.Read(ref _lastRead) < (long)NvidiaDemand.ReadWindow.TotalMilliseconds;
+
     internal void PublishSample(PcSnapshot sample) =>
         _snap = sample with { Seq = ++_seq, RunId = _runId };
 
@@ -101,7 +128,7 @@ public sealed partial class SystemMonitor(ILogger<SystemMonitor> log, ConfigStor
                 NetDownBps: Math.Round(down),
                 NetUpBps: Math.Round(up),
                 Disks: _disks,
-                UptimeSec: Environment.TickCount64 / 1000,
+                UptimeSec: UptimeSeconds(),
                 Gpus: gpus,
                 CpuPower: _cpuPower,
                 CpuCores: _cpuCores,
@@ -130,23 +157,41 @@ public sealed partial class SystemMonitor(ILogger<SystemMonitor> log, ConfigStor
         return NvidiaLoop(ct);
     }
 
-    // Keeps nvidia-smi running and reads one line per GPU per second, unless Settings turned it off (#716): then it is
-    // never started, and a running one is stopped within a second.
+    // Reads NVIDIA cards through nvidia-smi, one line per GPU per second, but only while a panel shows GPU data and, where
+    // the kernel puts the GPU to sleep (Linux runtime power management), only while the GPU is awake anyway (#1474):
+    // every nvidia-smi call wakes a sleeping laptop GPU, and the one-second stream used to keep it awake for good. While
+    // it sleeps the panel gets its name at 0 % from sysfs, which doesn't wake it. Settings can turn nvidia-smi off (#716):
+    // then it is never started, and a running one is stopped within a second.
     private async Task NvidiaLoop(CancellationToken ct)
     {
         bool Allowed() => config?.Get().NvidiaSmi != false;
+        bool Wanted() => Allowed() && PanelReading && (config is null || NvidiaDemand.WidgetShown(config.Get()));
+        var idle = new NvidiaIdle();
+        var retry = new NvidiaRetry();
+        IReadOnlyList<GpuInfo>? last = null; // the last reading: the names to show while the cards sleep
         while (!ct.IsCancellationRequested)
         {
-            if (!Allowed())
+            // not wanted, or waiting out a failed start (10 s; 10 min when there is no nvidia-smi at all, #1620)
+            if (!Wanted() || !retry.Due(_osGpus?.Any(g => g.Vendor == "nvidia") == true))
             {
                 _nvidia = null;
-                try { await Task.Delay(TimeSpan.FromSeconds(5), ct); } catch (OperationCanceledException) { return; }
+                try { await Task.Delay(TimeSpan.FromSeconds(1), ct); } catch (OperationCanceledException) { return; }
                 continue;
             }
+            var pm = NvidiaDemand.ReadPm();
+            var sleep = NvidiaDemand.SleepOf(pm);
+            if (sleep == GpuSleep.Asleep)
+            {
+                _nvidia = NvidiaDemand.Asleep(last, pm);
+                try { await Task.Delay(TimeSpan.FromSeconds(1), ct); } catch (OperationCanceledException) { return; }
+                continue;
+            }
+            var letSleep = false;
+            Exception? failure = null;
             try
             {
                 var names = Gpus.ParseNvidiaNames(await RunAsync("nvidia-smi", "--query-gpu=index,name,driver_version --format=csv,noheader", ct));
-                if (!Allowed()) continue; // turned off while the names were read: the stream is not started
+                if (!Wanted()) continue; // turned off, or nothing reads the GPU any more: the stream is not started
                 var psi = new ProcessStartInfo("nvidia-smi",
                     "--query-gpu=index,utilization.gpu,temperature.gpu,power.draw,power.limit,memory.used,memory.total,fan.speed,clocks.gr,clocks.mem " +
                     "--format=csv,noheader,nounits -lms 1000")
@@ -154,22 +199,57 @@ public sealed partial class SystemMonitor(ILogger<SystemMonitor> log, ConfigStor
                 using var p = Process.Start(psi)!;
                 JobObject.Track(p);
                 using var reg = ct.Register(() => { try { p.Kill(); } catch { } });
-                // turned off in Settings: stopped within a second even if nvidia-smi has gone quiet
-                using var watch = new System.Threading.Timer(_ => { if (!Allowed()) try { p.Kill(); } catch { } }, null, 1000, 1000);
+                // turned off in Settings or no longer read: stopped within a second even if nvidia-smi has gone quiet
+                using var watch = new System.Threading.Timer(_ => { if (!Wanted()) try { p.Kill(); } catch { } }, null, 1000, 1000);
+                idle.Restart();
                 var cards = new SortedDictionary<int, GpuInfo>();
                 while (await p.StandardOutput.ReadLineAsync(ct) is { } line)
                 {
-                    if (!Allowed()) { try { p.Kill(); } catch { } break; }
+                    if (!Wanted()) { try { p.Kill(); } catch { } break; }
                     if (Gpus.ParseNvidiaLine(line, names) is not { } row) continue;
                     cards[row.Index] = row.Gpu;
-                    _nvidia = cards.Values.ToList();
+                    _nvidia = last = cards.Values.ToList();
+                    retry.Succeeded();
+                    // judged once a second, on the last card's line; only a GPU the kernel can put to sleep is let go
+                    if (sleep == GpuSleep.Awake && row.Index == cards.Keys.Max() && idle.Reading(cards.Values, Environment.TickCount64))
+                    {
+                        letSleep = true;
+                        try { p.Kill(); } catch { }
+                        break;
+                    }
                 }
             }
             catch (OperationCanceledException) { return; }
-            catch (Exception ex) { log.LogDebug("nvidia-smi: {Msg}", ex.Message); }
+            catch (Exception ex)
+            {
+                failure = ex;
+                if (!NvidiaRetry.IsMissing(ex) || !retry.Missing) log.LogDebug("nvidia-smi: {Msg}", ex.Message);
+            }
+            if (letSleep)
+            {
+                // the idle reading stays on the panel meanwhile; one that stays awake is held by something else
+                if (!await FellAsleep(Wanted, ct) && Wanted()) idle.StayedAwake(Environment.TickCount64);
+                continue;
+            }
             _nvidia = null;
-            await Task.Delay(TimeSpan.FromSeconds(10), ct);
+            if (!Wanted()) continue; // stopped because nothing reads the GPU any more, not because nvidia-smi failed
+            retry.Failed(failure); // the wait is served at the top of the loop, a second at a time
         }
+    }
+
+    /// <summary>
+    /// Waits, with nvidia-smi stopped, for the kernel to suspend the GPU: up to a minute, since the NVIDIA driver lets a GPU
+    /// go only after it has had no client for a while (about 20 s on a GeForce laptop GPU). False when it stays awake or
+    /// nothing reads the GPU any more.
+    /// </summary>
+    private static async Task<bool> FellAsleep(Func<bool> wanted, CancellationToken ct)
+    {
+        for (var i = 0; i < 60 && wanted(); i++)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(1), ct);
+            if (NvidiaDemand.SleepOf(NvidiaDemand.ReadPm()) != GpuSleep.Awake) return true;
+        }
+        return false;
     }
 
     // Every vendor's GPU through the OS: Windows' graphics kernel and GPU counters, Linux sysfs (amdgpu, i915/xe).
@@ -200,13 +280,13 @@ public sealed partial class SystemMonitor(ILogger<SystemMonitor> log, ConfigStor
         }
     }
 
-    /// <summary>macOS has no nvidia-smi; the GPU's load and memory come from the IOAccelerator entries of ioreg.</summary>
+    /// <summary>macOS has no nvidia-smi; the GPU's load and memory come from the IOAccelerator registry entries.</summary>
     private async Task AppleGpuLoop(CancellationToken ct)
     {
         // A GPU with memory of its own (an Intel Mac's Radeon or Intel GPU) has its name and size on its PCI device. The
         // PCI devices are read only once such a GPU has shown up, and again only when the set of them changes (an eGPU
-        // plugged in): never on Apple silicon, whose GPU has no memory of its own. Each ioreg start costs WindowServer a
-        // Mach port (#695), so the poll below stays the only regular one.
+        // plugged in): never on Apple silicon, whose GPU has no memory of its own. The regular poll uses IOKit directly;
+        // ioreg remains only as a fallback and for the one-shot PCI lookup.
         IReadOnlyDictionary<string, MacPciGpu> cards = new Dictionary<string, MacPciGpu>();
         var cardsFor = "";          // the accelerators the PCI read found every card for
         var triesFor = ""; var tries = 0; var failures = 0;
@@ -215,9 +295,22 @@ public sealed partial class SystemMonitor(ILogger<SystemMonitor> log, ConfigStor
         {
             try
             {
-                // "" after a timeout: no GPU this round
-                var text = await RunIoreg(ct, "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator");
-                var own = OwnMemoryAccelerators(text);
+                string? text = null;
+                string own;
+#if !WINDOWS
+                IReadOnlyList<AppleAcceleratorReading>? readings = null;
+                if (AppleGpu.TryReadAccelerators(out var direct))
+                {
+                    readings = direct;
+                    own = AppleGpu.OwnMemoryAccelerators(direct);
+                }
+                else
+#endif
+                {
+                    // "" after a timeout: no GPU this round
+                    text = await RunIoreg(ct, "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator");
+                    own = OwnMemoryAccelerators(text);
+                }
                 if (own.Length > 0 && own != cardsFor && DateTime.UtcNow >= retryPci)
                 {
                     if (own != triesFor) { triesFor = own; tries = 0; }
@@ -229,7 +322,13 @@ public sealed partial class SystemMonitor(ILogger<SystemMonitor> log, ConfigStor
                     else retryPci = DateTime.UtcNow + next.Value;
                 }
                 // the SMC's GPU temperature exists only on Apple silicon; a GPU with memory of its own brings its own
-                var gpus = ParseAppleGpus(text, Memory().Total, cards);
+#if !WINDOWS
+                var gpus = readings is not null
+                    ? AppleGpu.BuildAppleGpus(readings, Memory().Total, cards)
+                    : ParseAppleGpus(text ?? "", Memory().Total, cards);
+#else
+                var gpus = ParseAppleGpus(text ?? "", Memory().Total, cards);
+#endif
                 _osGpus = gpus.Count == 0 ? null : gpus.Select(g => g.Integrated && g.Vendor == "apple" ? g with { Temp = _appleGpuTemp ?? g.Temp } : g).ToList();
             }
             catch (OperationCanceledException) { return; }
@@ -255,7 +354,15 @@ public sealed partial class SystemMonitor(ILogger<SystemMonitor> log, ConfigStor
                     smc ??= AppleSmc.Open();
                     if (smc is null) { log.LogInformation("CPU temperature: no SMC temperature sensors on this Mac"); return; }
                     (_cpuTemp, _appleGpuTemp) = smc.Read();
-                    await Task.Delay(2000, ct);
+                    // each reading is a dozen SMC calls into the kernel: the most expensive thing the agent does every
+                    // two seconds. With nothing showing PC stats and no temperature rule it reads every 30 s instead,
+                    // but it looks every 2 s whether that changed: a rule turned on in between must not act on a reading
+                    // up to 30 s old.
+                    for (var waited = 0; ; waited += 2000)
+                    {
+                        await Task.Delay(2000, ct);
+                        if (waited + 2000 >= 30_000 || config is null || TempWanted(config.Get())) break;
+                    }
                 }
                 catch (OperationCanceledException) { return; }
                 catch (Exception ex)
@@ -692,14 +799,15 @@ public sealed partial class SystemMonitor(ILogger<SystemMonitor> log, ConfigStor
     /// four or five times (#968, #169, #636). A filter row is never counted, not even when picked by name; in the
     /// automatic choice, neither is a row that is neither hardware nor has a connector.
     /// </summary>
-    internal static bool Counted(string name, string description, NetworkInterfaceType type, IReadOnlyList<string> chosen, IfFlags? flags = null)
+    internal static bool Counted(string name, string description, NetworkInterfaceType type,
+        IReadOnlyList<string> chosen, IfFlags? flags = null, bool? unixNames = null)
     {
         if (flags is { Filter: true }) return false;
         if (chosen.Count > 0) return chosen.Contains(name, StringComparer.OrdinalIgnoreCase);
         if (flags is { Hardware: false, Connector: false }) return false;
         if (type is not (NetworkInterfaceType.Ethernet or NetworkInterfaceType.Wireless80211 or NetworkInterfaceType.GigabitEthernet)) return false;
         var d = description + " " + name;
-        if (!OperatingSystem.IsWindows() && (name.StartsWith("docker") || name.StartsWith("veth") || name.StartsWith("br-")
+        if ((unixNames ?? !OperatingSystem.IsWindows()) && (name.StartsWith("docker") || name.StartsWith("veth") || name.StartsWith("br-")
             || name.StartsWith("virbr") || name.StartsWith("utun") || name.StartsWith("awdl") || name.StartsWith("llw"))) return false;
         return !(d.Contains("Virtual", StringComparison.OrdinalIgnoreCase) || d.Contains("Hyper-V", StringComparison.OrdinalIgnoreCase)
             || d.Contains("vEthernet", StringComparison.OrdinalIgnoreCase) || d.Contains("VMware", StringComparison.OrdinalIgnoreCase)
@@ -746,8 +854,7 @@ public sealed partial class SystemMonitor(ILogger<SystemMonitor> log, ConfigStor
             for (var i = 0; i < IfRow2Size; i += 8) Marshal.WriteInt64(row, i, 0);
             Marshal.WriteInt64(row, 0, (long)luid); // InterfaceLuid comes first: GetIfEntry2 looks the row up by it
             if (GetIfEntry2(row) != 0) return null;
-            var f = Marshal.ReadByte(row, IfRow2FlagsOffset);
-            return new IfFlags(Hardware: (f & 1) != 0, Filter: (f & 2) != 0, Connector: (f & 4) != 0);
+            return IfFlagsOf(Marshal.ReadByte(row, IfRow2FlagsOffset));
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { return null; }
         finally { Marshal.FreeHGlobal(row); }
@@ -763,6 +870,10 @@ public sealed partial class SystemMonitor(ILogger<SystemMonitor> log, ConfigStor
     // NetworkRateSampler, skips that reading (#1008)
     private static Dictionary<string, (long Rx, long Tx)> NetBytes(IReadOnlyList<string> chosen)
     {
+        if (OperatingSystem.IsWindows() && WindowsNetBytes(chosen) is { } windowsCounters) return windowsCounters;
+#if !WINDOWS
+        if (OperatingSystem.IsMacOS() && MacNetwork.TryReadBytes(chosen, out var macCounters)) return macCounters;
+#endif
         var counters = new Dictionary<string, (long Rx, long Tx)>();
         foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
         {
@@ -875,6 +986,9 @@ public sealed partial class SystemMonitor(ILogger<SystemMonitor> log, ConfigStor
     // Windows' page file is commit charge, not swap in use: no honest figure from this call, so the panel shows none
     private static (double Used, double Total) Swap() => (0, 0);
 
+    // GetTickCount64 goes on while Windows sleeps or hibernates, unlike the clocks behind it on macOS and Linux
+    private static long UptimeSeconds() => Environment.TickCount64 / 1000;
+
     [StructLayout(LayoutKind.Sequential)]
     private struct MEMORYSTATUSEX
     {
@@ -891,5 +1005,6 @@ public sealed partial class SystemMonitor(ILogger<SystemMonitor> log, ConfigStor
     private static (long Idle, long Total) CpuTimes() => UnixSystem.CpuTimes();
     private static (double Used, double Total) Memory() => UnixSystem.Memory();
     private static (double Used, double Total) Swap() => UnixSystem.Swap();
+    private static long UptimeSeconds() => UnixSystem.UptimeSeconds();
 #endif
 }
