@@ -51,12 +51,10 @@ var orphanNotes = ReapOrphanAgentPorts(Port, lanCfg);
 // a port Windows reserves or another program holds would stop the whole agent when it starts listening: Wi-Fi stays off
 // instead, and Settings says why (/api/lan "portProblem")
 var lanPortProblem = lanCfg.Enabled && lanCfg.Port != Port ? Lan.PortProblem(lanCfg.Port) : null;
+var wifiHosts = Lan.Addresses();
+if (lanCfg.Enabled && wifiHosts.Count == 0) lanPortProblem = "no-wifi";
 var lanCert = lanCfg.Enabled && lanCfg.Port != Port && lanPortProblem is null ? Lan.Certificate(configDir) : null;
 var activeLanPort = lanCert is not null ? lanCfg.Port : (int?)null;
-// USB uses the same certificate as Wi-Fi; the agent hands its fingerprint to the app over adb (see UsbLink.cs)
-var usbCert = lanCert ?? Lan.Certificate(configDir);
-var usb = new UsbLink(UsbLink.FreeLoopbackPort(), Lan.Fingerprint(usbCert));
-
 var builder = WebApplication.CreateBuilder(new WebApplicationOptions
 {
     Args = args,
@@ -68,10 +66,9 @@ builder.WebHost.ConfigureKestrel(k =>
     // percent-encoded, fit in 16 KB
     k.Limits.MaxRequestLineSize = 16 * 1024;
     k.Listen(IPAddress.Loopback, Port);
-    // USB: the end of the phone's adb reverse tunnel, on a port of its own, over TLS the app pins, with the app's key
-    k.Listen(IPAddress.Loopback, usb.Port, l => l.UseHttps(usbCert));
-    // Wi-Fi / Tailscale: HTTPS with a pinned self-signed certificate, token required (see Lan.cs).
-    if (lanCert is not null) k.Listen(IPAddress.Any, lanCfg.Port, l => l.UseHttps(lanCert));
+    // Only private Wi-Fi addresses may serve the companion.
+    if (lanCert is not null)
+        foreach (var host in wifiHosts) k.Listen(IPAddress.Parse(host), lanCfg.Port, l => l.UseHttps(lanCert));
 });
 builder.Logging.ClearProviders();
 builder.Logging.AddFilter("Microsoft", LogLevel.Warning);
@@ -81,7 +78,6 @@ builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.PropertyNamin
 
 builder.Services.AddSingleton(configStore);
 builder.Services.AddSingleton(endpoint);
-builder.Services.AddSingleton(usb);
 builder.Services.AddSingleton<AudioControl>();
 builder.Services.AddSingleton<AppCatalog>();
 builder.Services.AddSingleton(_ => new ShortcutIconUploads(Path.Combine(configDir, "icons")));
@@ -89,13 +85,6 @@ builder.Services.AddSingleton(_ => new SoundUploads(Path.Combine(configDir, "sou
 builder.Services.AddSingleton(_ => new WallpaperStore(configDir));
 builder.Services.AddSingleton(_ => new PagePictures(Path.Combine(configDir, "page-pictures")));
 builder.Services.AddSingleton<PairingCodes>();
-// The iOS app's cable link: usbmuxd reaches the app's loopback relay, and each authenticated pipe carries the
-// panel's TLS to the Wi-Fi listener above (see IosUsbBridge). It starts on its own and is quiet without an iPhone.
-builder.Services.AddSingleton(sp => new IosUsbBridge(
-    sp.GetRequiredService<ConfigStore>(),
-    activeLanPort,
-    sp.GetRequiredService<ILogger<IosUsbBridge>>()));
-builder.Services.AddHostedService(sp => sp.GetRequiredService<IosUsbBridge>());
 builder.Services.AddSingleton<SpotifyControl>();
 builder.Services.AddSingleton<PlexControl>();
 builder.Services.AddSingleton<ControlDeck>();
@@ -148,8 +137,9 @@ builder.Services.AddSingleton<CameraFeeds>();
 AddMonitor<GitHubMonitor>(builder.Services);
 AddMonitor<PingMonitor>(builder.Services);
 AddMonitor<ClipboardHistory>(builder.Services);
-AddMonitor<AdbReverse>(builder.Services);
-AddMonitor<SessionLockMonitor>(builder.Services);
+// Legacy tray and updater dependencies remain inert without the ADB worker.
+builder.Services.AddSingleton<AdbReverse>();
+
 AddMonitor<UpdateService>(builder.Services);
 AddMonitor<PrivacyMonitor>(builder.Services);
 AddMonitor<CalendarMonitor>(builder.Services);
@@ -174,7 +164,7 @@ AddMonitor<BatteryMonitor>(builder.Services);
 AddMonitor<RuleEngine>(builder.Services);
 AddMonitor<ChargeGuard>(builder.Services);
 // the phone's microphone into a virtual cable (off by default)
-AddMonitor<PhoneMic>(builder.Services);
+builder.Services.AddSingleton<PhoneMic>();
 builder.Services.AddHostedService<Tray>();
 // #1008: names a background service that failed and stopped the host, for the exit code below
 builder.Services.AddSingleton(sp => new HostFailure(() => sp.GetServices<IHostedService>(), sp.GetRequiredService<ILogger<HostFailure>>()));
@@ -216,15 +206,6 @@ if (portProblem is "in-use" or "reserved")
     // the phone acts on it through a shortcut command and reads it in /api/state (see PhoneDevices)
     PhoneDevices.Mic = app.Services.GetRequiredService<PhoneMic>();
 }
-
-var adbReverse = app.Services.GetRequiredService<AdbReverse>();
-Shortcuts.OnLocked = cfgNow =>
-{
-    if (cfgNow.Display.LockPhoneWithShortcut)
-    {
-        _ = Task.Run(() => adbReverse.SleepPhonesAsync());
-    }
-};
 
 ControlDeck.MapState(app);
 ControlDeck.MapLevels(app);
@@ -339,9 +320,8 @@ app.Use(async (ctx, next) =>
 });
 app.MapGet("/api/latency", () => Results.Json(timings.Summary()));
 
-// Security: who may reach what, by the port a request came in on (local, the phone's USB tunnel, the optional Wi-Fi
-// port). See RequestGate.
-var gate = new RequestGate(Port, SameOrigins, usb, activeLanPort, configStore,
+// Local settings and authenticated Wi-Fi are the only listeners.
+var gate = new RequestGate(Port, SameOrigins, null, activeLanPort, configStore,
     ctx => ctx.Request.Method == "GET" && ctx.Request.Path == "/api/controls/spotify/callback"
         && app.Services.GetRequiredService<SpotifyControl>().HasPendingState(ctx.Request.Query["state"]),
     app.Logger);
@@ -350,28 +330,6 @@ app.UseRouting();
 app.Use(gate.InvokeAsync);
 
 app.Map("/api/trackpad", TrackpadHandler.HandleEndpoint);
-
-// ---------------------------------------------------------------- Wi-Fi pairing (local / USB only)
-// The phone calls this through the USB tunnel and stores everything it needs to connect over Wi-Fi.
-app.MapGet("/api/pair", (HttpRequest req, ConfigStore cfg) =>
-{
-    var connection = req.HttpContext.Connection;
-    if (connection.LocalPort != usb.Port ||
-        !gate.PhoneAllowed(connection.LocalPort, req.IsHttps, req.Method, req.Path, req.Headers.Origin.ToString(), req.Headers.Authorization))
-        return Results.StatusCode(StatusCodes.Status403Forbidden);
-    var lan = cfg.Get().Lan;
-    if (!lan.Enabled || lanCert is null) return Results.Json(new { enabled = false, pc = Environment.MachineName });
-    return Results.Json(new
-    {
-        enabled = true,
-        pc = Environment.MachineName,
-        port = lanCfg.Port,
-        token = lan.Token,
-        fingerprint = Lan.Fingerprint(lanCert),
-        hosts = Lan.Addresses(),
-        macs = WakeOnLan.LocalMacs(),
-    });
-});
 
 // The MAC addresses of this computer's LAN adapters: the phone keeps them to wake this PC while the agent is not running.
 app.MapGet("/api/wake/macs", () => Results.Json(new { macs = WakeOnLan.LocalMacs() }));
@@ -382,10 +340,9 @@ app.MapPost("/api/pair/start", (ConfigStore cfg, PairingCodes codes) =>
     if (!cfg.Get().Lan.Enabled || lanCert is null)
         return Results.Json(new { enabled = false, configured = cfg.Get().Lan.Enabled });
     var (code, expiresAt, attempt) = codes.Start(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-    var hosts = Lan.Addresses();
+    var hosts = wifiHosts;
     var fingerprint = Lan.Fingerprint(lanCert);
     var link = PairingCodes.Link(Environment.MachineName, fingerprint, lanCfg.Port, hosts, code);
-    var apk = $"https://github.com/ersinkoc/phonebox/releases/download/v{AppPaths.Version}/PhoneBox-{AppPaths.Version}.apk";
     return Results.Json(new
     {
         enabled = true,
@@ -398,8 +355,6 @@ app.MapPost("/api/pair/start", (ConfigStore cfg, PairingCodes codes) =>
         check = PairingCodes.Check(fingerprint),
         link,
         qr = PairingCodes.Svg(link),
-        app = apk,
-        appQr = PairingCodes.Svg(apk),
     });
 });
 app.MapPost("/api/pair/cancel", (long attempt, PairingCodes codes) => { codes.Cancel(attempt); return Results.Ok(); });
@@ -413,22 +368,16 @@ app.MapGet("/api/lan", (ConfigStore cfg) => Results.Json(new
     active = lanCert is not null,
     port = lanCfg.Port,
     // with a port that could not be opened, only a new port (or turning Wi-Fi on again later) needs a restart
-    restartNeeded = lanPortProblem is not null
+    restartNeeded = lanPortProblem == "no-wifi" ? cfg.Get().Lan.Enabled : lanPortProblem is not null
         ? cfg.Get().Lan.Enabled && cfg.Get().Lan.Port != lanCfg.Port
         : cfg.Get().Lan.Enabled != (lanCert is not null) || (lanCert is not null && cfg.Get().Lan.Port != lanCfg.Port),
     portProblem = lanPortProblem,
-    hosts = Lan.Addresses(),
+    hosts = wifiHosts,
     fingerprint = lanCert is null ? null : Lan.Fingerprint(lanCert),
 }));
 
 app.MapGet("/api/update", (UpdateService upd, ConfigStore cfg, HttpRequest req) =>
-    Results.Json(new { status = upd.Status(!RequestGate.IsIosApp(req.Headers)), auto = cfg.Get().Updates.Auto, installed = UpdateService.CanUpdateAgent }));
-// Settings › General: install the phone app on a phone that does not have it yet (local only).
-app.MapPost("/api/phone/install", async (UpdateService upd) =>
-    await upd.InstallAppAsync() is { } error ? Results.BadRequest(new { error }) : Results.Ok(new { ok = true }));
-// Settings › Phone connection › Wi-Fi ADB: pair with Wireless debugging and connect adb to it (local only, like the routes
-// around it: not on the phone's allow-lists)
-WifiAdb.Map(app);
+    Results.Json(new { status = upd.Status(!RequestGate.IsIosApp(req.Headers), RequestGate.AppVersion(req.Headers)), auto = cfg.Get().Updates.Auto, installed = UpdateService.CanUpdateAgent }));
 app.MapPost("/api/update/check", async (UpdateService upd) => { await upd.CheckAsync(); return Results.Json(upd.Status()); });
 // Settings › Updates › See changelog (local only, like the other update routes: not on the phone's allow-lists)
 app.MapGet("/api/update/changelog", async (UpdateService upd, HttpRequest req, CancellationToken ct) =>
@@ -619,13 +568,12 @@ app.MapGet("/api/info", (AdbReverse adb, ConfigStore cfg, SystemMonitor monitor)
     sensors = new { lhm = monitor.LhmStatus },
     configPath = cfg.Path,
     logPath = AppPaths.LogPath,
-    adb = AdbReverse.FindAdb(cfg.Get().AdbPath),
-    // USB (adb) or a live stream from the phone in the last few seconds, which covers Wi-Fi / Tailscale too
-    connected = ApprovalStore.LinkVia(adb.Connected) is not null,
-    via = ApprovalStore.LinkVia(adb.Connected),
+    wifiOnly = true,
+    connected = ApprovalStore.LinkVia(false) is not null,
+    via = ApprovalStore.LinkVia(false),
     devices = adb.AllDevices,
     appMissing = adb.MissingApp,
-    usbProblem = adb.UsbProblem,
+    connectedDevices = PhoneRegistry.Connected(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
     webviewProblem = WebViewDoctor.DiagnoseRecent(PhoneRegistry.All(), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
     // the clipboard bridge is on but macOS gives the agent no text (its paste privacy setting): the card says so
     bridgeRefused = app.Services.GetService<ClipboardBridge>()?.Refused ?? false,
@@ -674,7 +622,7 @@ app.MapPost("/api/phone-mic/setup", async (ConfigStore cfg, CancellationToken ct
     var r = await PhoneDeviceSetup.SetupMicAsync(cfg, PhoneDeviceSetup.PlaybackDevices, (url, t) => PhoneDeviceSetup.DownloadAsync(http, url, t), ct);
     return Results.Json(r);
 });
-app.MapPost("/api/phone/open", async (AdbReverse adb) => { await adb.OpenPanelAsync(); return Results.Ok(); });
+
 
 // Widget types and page templates for the settings page's layout editor.
 app.MapGet("/api/catalog", () => Results.Text($"{{\"cols\":{Catalog.Cols},\"rows\":{Catalog.Rows},\"maxRows\":{Catalog.MaxRows},\"widgets\":{Catalog.WidgetsJson},\"templates\":{Catalog.TemplatesJson}}}",
@@ -711,19 +659,28 @@ app.MapPost("/api/notify", async (HttpRequest req, PushStore push) =>
 
 // ?countdown=0 switches at once; otherwise the phone counts down like for a rule. ?device=<id>, once per phone, switches
 // only those phones (Open on phone in the settings, #1320); without it every phone switches.
-app.MapPost("/api/goto/{page}", (string page, int? countdown, HttpRequest req, PushStore push) =>
+// All navigation routes respect the same selection, including relative page changes.
+IResult Navigate(HttpRequest req, PushStore push, string? page = null, int? countdown = null, string? step = null)
 {
-    var count = countdown is { } c ? Math.Clamp(c, 0, 30) : (int?)null;
-    var devices = PanelEvent.DeviceIds(req.Query["device"]);
-    return Results.Json(push.Emit("goto", devices is null
-        ? JsonSerializer.SerializeToElement(new { page, countdown = count })
-        : JsonSerializer.SerializeToElement(new { page, countdown = count, devices })));
-});
+    var targets = req.Query["device"];
+    if (!PanelEvent.TryTargets(targets, out var devices))
+        return Results.BadRequest(new { error = "Invalid device selection" });
 
-// "next" and "prev" are relative: only the phone knows which page it shows, and it clamps at the edges (#616).
-// The payload carries a "step" field, not a "page": a page id called "next" must keep meaning that page.
-app.MapPost("/api/goto/next", (PushStore push) => Results.Json(push.Emit("goto", JsonSerializer.SerializeToElement(new { step = "next" }))));
-app.MapPost("/api/goto/prev", (PushStore push) => Results.Json(push.Emit("goto", JsonSerializer.SerializeToElement(new { step = "prev" }))));
+    var payload = new Dictionary<string, object?>();
+    if (step is not null) payload["step"] = step;
+    else
+    {
+        payload["page"] = page;
+        payload["countdown"] = countdown is { } c ? Math.Clamp(c, 0, 30) : null;
+    }
+    if (devices is not null) payload["devices"] = devices;
+    return Results.Json(push.Emit("goto", JsonSerializer.SerializeToElement(payload)));
+}
+
+app.MapPost("/api/goto/{page}", (string page, int? countdown, HttpRequest req, PushStore push) =>
+    Navigate(req, push, page, countdown));
+app.MapPost("/api/goto/next", (HttpRequest req, PushStore push) => Navigate(req, push, step: "next"));
+app.MapPost("/api/goto/prev", (HttpRequest req, PushStore push) => Navigate(req, push, step: "prev"));
 
 app.MapPost("/api/refresh", (bool? reload, PushStore push) =>
 {
@@ -732,13 +689,13 @@ app.MapPost("/api/refresh", (bool? reload, PushStore push) =>
 });
 
 // ---------------------------------------------------------------- phone panel API
-object State(IServiceProvider sp, long? ev, bool includeAndroid = true, string? device = null)
+object State(IServiceProvider sp, long? ev, bool includeAndroid = true, string? device = null, string? version = null)
 {
     var upd = sp.GetRequiredService<UpdateService>();
     var push = sp.GetRequiredService<PushStore>();
     return new
     {
-        update = upd.Status(includeAndroid) is { } u && (u.AppUpdate || u.AgentUpdate) ? new { latest = u.Latest, app = u.AppUpdate, agent = u.AgentUpdate, wifiApk = includeAndroid && upd.WifiApk } : null,
+        update = upd.Status(includeAndroid, version) is { } u && (u.AppUpdate || u.AgentUpdate) ? new { latest = u.Latest, app = u.AppUpdate, agent = u.AgentUpdate, wifiApk = includeAndroid && upd.WifiApk } : null,
         ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
         host = Environment.MachineName,
         os = AppPaths.Os, // the Trackpad's gesture vibration is only for the computers that act on a gesture (macOS)
@@ -797,12 +754,7 @@ app.MapGet("/api/photos/{id}/name", (string id, string? widget, HttpRequest req,
 // "fresh" is read as text, not bound as a bool: a value the bool binder can't parse ("1") would answer 400 instead
 app.MapGet("/api/camera", (string? widget, string? fresh, string? screen, HttpRequest req, HttpResponse res, CameraFeeds cameras) =>
 {
-    // the screen goes over Wi-Fi only when allowed (#1131): the port says the route, and on the adb tunnel the phone's own
-    // key says whether it is on a cable or on Wireless debugging. An iPhone's USB link arrives on the Wi-Fi port
-    // (IosUsbBridge), so it counts as Wi-Fi here, the stricter side
-    var port = req.HttpContext.Connection.LocalPort;
-    var route = CameraFeeds.RouteOf(port, usb.Port, Port, port == usb.Port ? usb.SerialsOf(req.Headers.Authorization) : []);
-    // "screen=1": the panel shows the Screen sign over this camera's pictures, so it may be sent the screen (and only then)
+    var route = CameraFeeds.RouteOf(req.HttpContext.Connection.LocalPort, -1, Port, []);
     var (status, jpeg, state) = cameras.Frame(req.Headers["X-PhoneBox-Device"].ToString(), widget, fresh is "true" or "1", route, screenSign: screen is "1");
     res.Headers.CacheControl = "no-store";
     res.Headers["X-Content-Type-Options"] = "nosniff";
@@ -1134,13 +1086,11 @@ app.MapPost("/api/rules/pause", (int? minutes, RuleEngine rules) =>
 });
 
 app.MapGet("/api/state", (long? ev, HttpContext ctx) =>
-    Results.Json(State(ctx.RequestServices, ev, !RequestGate.IsIosApp(ctx.Request.Headers), ctx.Request.Headers["X-PhoneBox-Device"].ToString())));
+    Results.Json(State(ctx.RequestServices, ev, !RequestGate.IsIosApp(ctx.Request.Headers), ctx.Request.Headers["X-PhoneBox-Device"].ToString(), RequestGate.AppVersion(ctx.Request.Headers))));
 
 // Live stream (server-sent events) for the phone: "state" every second, "event" as soon as one happens, "work" when it
 // changes. The Android shell keeps one connection open instead of polling; the panel falls back to polling without it.
-// Open streams wake on the same second, so build one state frame per platform group on each tick.
-// Everything State() reads is a singleton, so the root provider will do.
-var stateFrames = new StateFrameCache(() => State(app.Services, null), new JsonSerializerOptions(JsonSerializerDefaults.Web));
+// Android update state depends on the requesting phone’s installed version.
 var iosStateFrames = new StateFrameCache(() => State(app.Services, null, includeAndroid: false), new JsonSerializerOptions(JsonSerializerDefaults.Web));
 app.MapGet("/api/stream", async (HttpContext ctx, PushStore push, SessionMonitor sessions, GitHubMonitor gh, SpectrumAnalyzer spectrum,
     IHostApplicationLifetime life, ILogger<Program> log) =>
@@ -1151,8 +1101,10 @@ app.MapGet("/api/stream", async (HttpContext ctx, PushStore push, SessionMonitor
     var ct = linked.Token;
     var isPhone = ctx.Request.Headers.ContainsKey("X-PhoneBox-App");
     var device = ctx.Request.Headers["X-PhoneBox-Device"].ToString();
-    var frames = RequestGate.IsIosApp(ctx.Request.Headers) ? iosStateFrames : stateFrames;
-    var via = ctx.Connection.LocalPort == usb.Port ? "USB" : ctx.Connection.LocalPort == Port ? "local" : "Wi-Fi";
+    var version = RequestGate.AppVersion(ctx.Request.Headers);
+    var frames = RequestGate.IsIosApp(ctx.Request.Headers) ? iosStateFrames :
+        new StateFrameCache(() => State(app.Services, null, version: version), new JsonSerializerOptions(JsonSerializerDefaults.Web));
+    var via = ctx.Connection.LocalPort == Port ? "local" : "Wi-Fi";
     log.LogInformation("live stream opened ({Who}, {Via})", isPhone ? "phone" : "other client", via);
     ctx.Response.ContentType = "text/event-stream";
     ctx.Response.Headers["X-Accel-Buffering"] = "no";
@@ -1186,9 +1138,16 @@ app.MapGet("/api/stream", async (HttpContext ctx, PushStore push, SessionMonitor
             if (tickDue || pokeDue)
             {
                 Volatile.Write(ref poked, 0); // before the frame is built: a change during the build is answered by the next pass
-                if (isPhone) Interlocked.Exchange(ref ApprovalStore.PhoneLastSeen, now);
+                if (ctx.Connection.LocalPort != Port &&
+                    !gate.PhoneAllowed(ctx.Connection.LocalPort, ctx.Request.IsHttps, ctx.Request.Method, ctx.Request.Path,
+                        ctx.Request.Headers.Origin.ToString(), ctx.Request.Headers.Authorization)) break;
                 await ctx.Response.WriteAsync(frames.Get(push.Seq, StateSignal.Version), ct);
                 await ctx.Response.Body.FlushAsync(ct);
+                if (isPhone)
+                {
+                    Interlocked.Exchange(ref ApprovalStore.PhoneLastSeen, now);
+                    PhoneRegistry.Heartbeat(device, now);
+                }
                 lastState = now;
             }
             if (tickDue)
@@ -1199,7 +1158,7 @@ app.MapGet("/api/stream", async (HttpContext ctx, PushStore push, SessionMonitor
                     var json = JsonSerializer.Serialize(work, opts);
                     if (json != lastWork) { lastWork = json; await Send("work", work); }
                 }
-                next = (now / 1000 + 1) * 1000; // the next whole second, the same for every stream (see stateFrames)
+                next = (now / 1000 + 1) * 1000; // the next whole second, the same for every stream
             }
             // spectrum frames for a visualizer on screen (SpectrumAnalyzer runs only while a panel asks for it). While
             // capture runs, every open stream gets them, also a second phone without a visualizer: the stream is opened
@@ -1405,12 +1364,11 @@ app.MapGet("/api/widget/{page}/{widget}", (string page, string widget, bool? for
 app.MapGet("/api/config", (ConfigStore cfg, HttpRequest req, ShortcutIconUploads icons, SoundUploads sounds, WallpaperStore wallpaper, PagePictures pagePictures) =>
 {
     var settings = cfg.Get();
-    var standby = req.HttpContext.Connection.LocalPort == usb.Port && usb.MatchesPhone(settings.DeviceSerial, req.Headers.Authorization);
     return Results.Json(new
     {
         version = cfg.Version.ToString(),
         config = settings.ToPublic(req.Headers["X-PhoneBox-Device"].ToString(),
-            s => icons.Revision(s.Id) is { } up ? (up, true) : (ShortcutIcons.Revision(s), false), wallpaper.Revision(), standby,
+            s => icons.Revision(s.Id) is { } up ? (up, true) : (ShortcutIcons.Revision(s), false), wallpaper.Revision(), false,
             pagePicture: pagePictures.Revision, soundRev: sounds.Revision)
     });
 });
@@ -1448,6 +1406,7 @@ app.MapGet("/api/phones", (ConfigStore cfg) =>
         model = seen.TryGetValue(id, out var s) ? s.Model : null,
         lastSeen = s?.LastSeen,
         via = s?.Via,
+        appVersion = s?.AppVersion,
         webView = s?.WebView,
         viewport = s?.Viewport,
         chromium = s?.Engine,
@@ -1670,9 +1629,11 @@ app.MapDelete("/api/settings/sound", (string kind, HttpRequest req, ConfigStore 
 });
 
 app.Lifetime.ApplicationStarted.Register(() =>
-    app.Logger.LogInformation("PhoneBox agent {Version} ready on http://127.0.0.1:{Port}, phone USB port {UsbPort} (config: {Path})",
-        AppPaths.Version, Port, usb.Port, configPath));
-if (lanPortProblem is not null)
+    app.Logger.LogInformation("PhoneBox agent {Version} ready on http://127.0.0.1:{Port} (config: {Path})",
+        AppPaths.Version, Port, configPath));
+if (lanPortProblem == "no-wifi")
+    app.Logger.LogWarning("Connect to Wi-Fi and restart the agent to enable phone pairing.");
+else if (lanPortProblem is not null)
     app.Lifetime.ApplicationStarted.Register(() => app.Logger.LogWarning(
         "Wi-Fi is off: port {LanPort} could not be opened ({Problem}). Choose another port in Settings › Wi-Fi{Hint}",
         lanCfg.Port, lanPortProblem,

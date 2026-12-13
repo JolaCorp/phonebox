@@ -63,7 +63,7 @@ import java.util.Locale
 /**
  * Full-screen desk panel. The UI is plain HTML/JS bundled in assets/www.
  * The UI calls "/agent/..." URLs; they are intercepted here and forwarded to the PhoneBox agent on the PC,
- * over USB (adb reverse) or, once paired, over Wi-Fi / Tailscale (see AgentLink). The WebView itself therefore
+ * over Wi-Fi after pairing (see AgentLink). The WebView itself therefore
  * never makes local-network requests for the panel (no CORS, mixed-content or local-network-access issues); only a web
  * page that a Custom HTML widget shows by address loads from the network, in its own frame and origin.
  */
@@ -686,7 +686,6 @@ class MainActivity : Activity(), SensorEventListener {
         }
         val none = context.getString(R.string.conn_none)
         val via = when (link.route) {
-            AgentLink.Route.USB -> "USB"
             AgentLink.Route.WIFI -> "Wi-Fi"
             AgentLink.Route.NONE -> context.getString(R.string.conn_route_none)
         }

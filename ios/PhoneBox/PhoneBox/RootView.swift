@@ -39,11 +39,6 @@ private struct PanelIdentity: Hashable {
     let paired: [PairedComputer]
 }
 
-/// The cable state of the current panel, for the options sheet, which outlives any one panel.
-private final class USBStatus: ObservableObject {
-    @Published var isConnected = false
-}
-
 /// The panel shares the screen with a paired-computers options button: details, switching, pairing and Forget.
 /// On notched and Dynamic Island iPhones the button sits inside the unused safe area (beside the Dynamic Island
 /// or notch in portrait, or at the top of the trailing safe area in landscape) so no dedicated toolbar bar pushes
@@ -54,7 +49,6 @@ private struct PanelScreen: View {
     let computer: PairedComputer
     @EnvironmentObject private var pairing: PairingStore
     @State private var showingOptions = false
-    @StateObject private var usbStatus = USBStatus()
 
     var body: some View {
         ZStack {
@@ -68,11 +62,11 @@ private struct PanelScreen: View {
                 )
 
                 ZStack(alignment: .topTrailing) {
-                    // A new identity builds the panel again with a fresh client and USB link: switching computers (a page with
+                    // A new identity builds the panel again with a fresh client: switching computers (a page with
                     // that computer's layout), pairing or forgetting one (the others to ask), pairing the same computer again
                     // (new addresses or token), or a new pick (the computer to go back to, even when the pick is the computer
                     // already on screen). An outstanding probe or pick check of the old client is discarded.
-                    PanelBody(computer: computer, others: pairing.others, preferred: pairing.pickElsewhere, status: usbStatus)
+                    PanelBody(computer: computer, others: pairing.others, preferred: pairing.pickElsewhere)
                         .id(PanelIdentity(shown: computer, pick: pairing.preferredID, paired: pairing.computers))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .padding(.top, CGFloat(layout.panelTopInset))
@@ -94,45 +88,32 @@ private struct PanelScreen: View {
             }
         }
         .sheet(isPresented: $showingOptions) {
-            ComputerOptionsView(computer: computer, usb: usbStatus)
+            ComputerOptionsView(computer: computer)
                 .environmentObject(pairing)
         }
     }
 }
 
-/// The part built again with each identity: the WebView, its client and the USB link.
+/// The part built again with each identity: the WebView, and its client.
 private struct PanelBody: View {
     let computer: PairedComputer
     let others: [PairedComputer]
     let preferred: PairedComputer?
-    let status: USBStatus
     @EnvironmentObject private var pairing: PairingStore
-    @StateObject private var usb: USBLink
-
-    init(computer: PairedComputer, others: [PairedComputer], preferred: PairedComputer?, status: USBStatus) {
-        self.computer = computer
-        self.others = others
-        self.preferred = preferred
-        self.status = status
-        _usb = StateObject(wrappedValue: USBLink(computer: computer))
-    }
 
     var body: some View {
         PanelView(
             computer: computer,
             others: others,
             preferred: preferred,
-            usb: usb,
             onSwitch: { from, found in pairing.follow(from: from, to: found.id) },
             onSelect: { id in pairing.choose(id, from: computer.id) }
         )
-        .onReceive(usb.$isConnected) { status.isConnected = $0 }
     }
 }
 
 private struct ComputerOptionsView: View {
     let computer: PairedComputer
-    @ObservedObject var usb: USBStatus
     @EnvironmentObject private var pairing: PairingStore
     @Environment(\.dismiss) private var dismiss
     @State private var addingComputer = false
@@ -202,11 +183,6 @@ private struct ComputerOptionsView: View {
                         .textSelection(.enabled)
                     InfoRow("Check code", value: computer.checkCode)
                         .font(.system(.body, design: .monospaced))
-                }
-                Section {
-                    InfoRow("USB cable", value: usb.isConnected ? "Connected" : "Not connected")
-                } footer: {
-                    Text("The desktop agent carries the cable link automatically; keep it running. USB reuses this pairing's certificate and token, so no Wi-Fi network is needed once the app is paired.")
                 }
                 Section {
                     Button("Forget this computer", role: .destructive) {

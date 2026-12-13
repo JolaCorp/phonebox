@@ -15,7 +15,7 @@ namespace PhoneBox.Agent;
 /// </summary>
 /// <param name="lanPort">The Wi-Fi listener's port, or null when the agent did not open one.</param>
 /// <param name="spotifyCallback">True for the browser's return from the Spotify sign-in, which a foreign site starts.</param>
-internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink usb, int? lanPort, ConfigStore config,
+internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink? usb, int? lanPort, ConfigStore config,
     Func<HttpContext, bool> spotifyCallback, ILogger log)
 {
     /// <summary>
@@ -54,16 +54,19 @@ internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink u
     public bool PhoneAllowed(int port, bool isHttps, string method, PathString path, string origin, string? authorization)
     {
         if (!isHttps) return false;
-        if (port == usb.Port) return usb.Authorize(method, path, origin, authorization) == UsbLink.Access.Allowed;
+        if (usb is not null && port == usb.Port) return usb.Authorize(method, path, origin, authorization) == UsbLink.Access.Allowed;
         if (lanPort is { } wifi && port == wifi)
             return Lan.AuthorizeRequest(config.Get().Lan, method, path, origin, authorization, null) == Lan.LanAccess.Phone;
         return false;
     }
 
+    internal static string? AppVersion(IHeaderDictionary headers) =>
+        headers["X-PhoneBox-App"].ToString() is { Length: > 0 and < 32 } version ? version : null;
+
     public async Task InvokeAsync(HttpContext ctx, Func<Task> next)
     {
         var origin = ctx.Request.Headers.Origin.ToString();
-        if (ctx.Connection.LocalPort == usb.Port && ctx.Request.IsHttps)
+        if (usb is not null && ctx.Connection.LocalPort == usb.Port && ctx.Request.IsHttps)
         {
             // the phone over USB: only with its app's key, and only the paths the phone uses
             var access = usb.Authorize(ctx.Request.Method, ctx.Request.Path, origin, ctx.Request.Headers.Authorization);
@@ -113,8 +116,8 @@ internal sealed class RequestGate(int localPort, string[] sameOrigins, UsbLink u
         if (ctx.Request.Headers.TryGetValue("X-PhoneBox-Device", out var device))
         {
             var problem = PhoneRegistry.Touch(device.ToString(), ctx.Request.Headers["X-PhoneBox-Model"].ToString(),
-                ctx.Connection.LocalPort == usb.Port ? "USB" : ctx.Connection.LocalPort == localPort ? "local" : "Wi-Fi", ctx.Request.Headers["X-PhoneBox-WebView"].ToString(),
-                ctx.Request.Headers["X-PhoneBox-WebView-Engine"].ToString());
+                ctx.Connection.LocalPort == usb?.Port ? "USB" : ctx.Connection.LocalPort == localPort ? "local" : "Wi-Fi", ctx.Request.Headers["X-PhoneBox-WebView"].ToString(),
+                ctx.Request.Headers["X-PhoneBox-WebView-Engine"].ToString(), AppVersion(ctx.Request.Headers));
             if (problem is not null) log.LogWarning("WebView: {Problem}", problem);
         }
         // Only Android app versions are compared against the APK release in UpdateService.Status(): the iOS app has its

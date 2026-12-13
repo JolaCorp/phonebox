@@ -24,13 +24,19 @@ public sealed record PanelEvent(long Seq, string Kind, JsonElement? Data, long A
         return false;
     }
 
-    /// <summary>The device ids of a ?device= list that look like the ones phones send (letters and digits, up to 32),
-    /// without repeats; null when none is left, so the event goes to every phone.</summary>
-    public static string[]? DeviceIds(IEnumerable<string?> values)
+    // Only an omitted selection broadcasts. Reject malformed or oversized lists as a whole.
+    public static bool TryTargets(IEnumerable<string?> values, out string[]? devices)
     {
-        var ids = values.Where(v => !string.IsNullOrEmpty(v) && v.Length <= 32 && v.All(char.IsAsciiLetterOrDigit))
-            .Select(v => v!).Distinct().Take(32).ToArray();
-        return ids.Length > 0 ? ids : null;
+        devices = null;
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var id in values)
+        {
+            if (string.IsNullOrEmpty(id) || id.Length > 32 || !id.All(char.IsAsciiLetterOrDigit)) return false;
+            ids.Add(id);
+            if (ids.Count > 32) return false;
+        }
+        if (ids.Count > 0) devices = ids.ToArray();
+        return true;
     }
 }
 

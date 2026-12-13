@@ -85,10 +85,10 @@ public sealed class UpdateService(ConfigStore cfg, AdbReverse adb, IHostApplicat
     private bool PhoneRetryPending => _latest?.Version is { } latest && _phoneRetryFor == latest
         && _phoneRetry.Any(cfg.Get().UsesUsbDevice);
 
-    public UpdateStatus Status(bool includeAndroid = true)
+    public UpdateStatus Status(bool includeAndroid = true, string? requestingVersion = null)
     {
         var latest = _latest?.Version;
-        var appVersion = includeAndroid ? AppVersion : null;
+        var appVersion = includeAndroid ? requestingVersion ?? AppVersion : null;
         return new UpdateStatus(AppPaths.Version, appVersion, latest, _latest?.Url,
             latest is not null && Newer(latest, AppPaths.Version) && (RunningInBundle ? _latest!.AgentDmg : _latest!.AgentZip) is not null,
             includeAndroid && latest is not null && _latest!.Apk is not null
@@ -192,8 +192,7 @@ public sealed class UpdateService(ConfigStore cfg, AdbReverse adb, IHostApplicat
             else if (s.AppUpdate && !automatic && !PhoneRetryPending)
             {
                 failed = true;
-                _error = "The phone app was not updated. "
-                    + (adb.UsbProblem ?? "Connect the phone over USB, or choose its Wi-Fi ADB address under Phone to use (a phone over Wi-Fi is used only when it is picked there), then try again.");
+                _error = "Install the app update from the update notice on each Wi-Fi panel.";
                 log.LogWarning("{Msg}", _error);
             }
             if (s.AgentUpdate && CanUpdateAgent && !(automatic && RunningInBundle && _bundleFailedVersion is { } failed1 && failed1 == _latest?.Version))

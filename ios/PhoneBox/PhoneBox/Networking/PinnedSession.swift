@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import Network
 import CryptoKit
 
 /// Evaluates the agent's self-signed TLS certificate by its SHA-256 pin and nothing else.
@@ -66,6 +67,33 @@ final class PinnedTrustDelegate: NSObject, URLSessionDelegate, @unchecked Sendab
 final class PinnedSession: @unchecked Sendable {
     private let delegate: PinnedTrustDelegate
     private let session: URLSession
+    private let monitor = NWPathMonitor()
+    private var wifiAvailable: Bool?
+    private var waiting: [CheckedContinuation<Bool, Never>] = []
+
+    private func updateWifi(_ available: Bool) {
+        lock.lock()
+        wifiAvailable = available
+        let pending = waiting
+        waiting.removeAll()
+        let cancel = available ? [] : Array(activeTasks)
+        lock.unlock()
+        for waiter in pending { waiter.resume(returning: available) }
+        for task in cancel { task.cancel() }
+    }
+
+    private func onWifi() async -> Bool {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if let available = wifiAvailable {
+                lock.unlock()
+                continuation.resume(returning: available)
+            } else {
+                waiting.append(continuation)
+                lock.unlock()
+            }
+        }
+    }
     private let lock = NSLock()
     private var invalidated = false
     private var activeTasks = Set<URLSessionDataTask>()
@@ -106,6 +134,7 @@ final class PinnedSession: @unchecked Sendable {
     init(pin: String, timeout: TimeInterval) {
         let delegate = PinnedTrustDelegate(pin: pin)
         let configuration = URLSessionConfiguration.ephemeral
+        configuration.allowsCellularAccess = false
         configuration.timeoutIntervalForRequest = timeout
         configuration.timeoutIntervalForResource = max(timeout, 30)
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -113,6 +142,11 @@ final class PinnedSession: @unchecked Sendable {
         configuration.urlCache = nil
         self.delegate = delegate
         self.session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        monitor.pathUpdateHandler = { [weak self] path in
+            self?.updateWifi(path.status == .satisfied && path.usesInterfaceType(.wifi)
+                && !path.usesInterfaceType(.other) && !path.usesInterfaceType(.wiredEthernet))
+        }
+        monitor.start(queue: DispatchQueue(label: "PhoneBox.WiFi"))
     }
 
     var sawCertificateMismatch: Bool { delegate.sawCertificateMismatch }
@@ -120,11 +154,12 @@ final class PinnedSession: @unchecked Sendable {
     func resetMismatch() { delegate.resetMismatch() }
 
     func data(for request: URLRequest) async throws -> (HTTPURLResponse, Data) {
+        guard await onWifi() else { throw URLError(.notConnectedToInternet) }
         let handle = CancellationHandle()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
-                if invalidated || Task.isCancelled || handle.isCancelled {
+                if invalidated || wifiAvailable != true || Task.isCancelled || handle.isCancelled {
                     lock.unlock()
                     continuation.resume(throwing: CancellationError())
                     return
@@ -171,6 +206,8 @@ final class PinnedSession: @unchecked Sendable {
         for task in tasks {
             task.cancel()
         }
+        monitor.cancel()
+        updateWifi(false)
         session.invalidateAndCancel()
     }
 }

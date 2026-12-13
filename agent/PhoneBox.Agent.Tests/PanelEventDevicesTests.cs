@@ -38,11 +38,24 @@ public sealed class PanelEventDevicesTests
     }
 
     [Fact]
-    public void DeviceIdsKeepOnlyWellFormedIdsOnce()
+    public void OnlyOmittingTheSelectionBroadcasts()
     {
-        Assert.Equal(["abc123", "DEF456"], PanelEvent.DeviceIds(["abc123", "", null, "a b", "x/y", "DEF456", "abc123", new string('a', 33)]));
-        Assert.Null(PanelEvent.DeviceIds([]));
-        Assert.Null(PanelEvent.DeviceIds(["../etc", ""]));
+        Assert.True(PanelEvent.TryTargets([], out var all));
+        Assert.Null(all);
+        Assert.True(PanelEvent.TryTargets(["abc123", "DEF456", "abc123"], out var ids));
+        Assert.Equal(["abc123", "DEF456"], ids);
+        Assert.False(PanelEvent.TryTargets(["abc123", ""], out _));
+        Assert.False(PanelEvent.TryTargets(["../etc"], out _));
+        Assert.False(PanelEvent.TryTargets([new string('a', 33)], out _));
+        Assert.False(PanelEvent.TryTargets(Enumerable.Range(1, 33).Select(i => i.ToString()), out _));
+    }
+
+    [Fact]
+    public void RelativeNavigationOnlyReachesTheSelectedPanel()
+    {
+        var e = Event("goto", new { step = "next", devices = new[] { "panelA" } });
+        Assert.True(e.Reaches("panelA"));
+        Assert.False(e.Reaches("panelB"));
     }
 
     [Fact]

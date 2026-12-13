@@ -30,7 +30,7 @@
 </p>
 
 <p align="center"><b>Turn an old Android phone into a desk panel for your computer.</b><br>
-PC stats, AI coding sessions, music and touch controls over USB or Wi-Fi.<br>
+PC stats, AI coding sessions, music and touch controls over Wi-Fi.<br>
 Windows, Linux and macOS. No root, PhoneBox account or cloud service required.</p>
 
 <p align="center">
@@ -75,47 +75,22 @@ answer Claude Code's and OpenCode's questions, or reply to Claude Code when a tu
 
 ## Quick start
 
-You need an **Android 5+ phone** (Android 6 or later recommended) and a supported computer. USB uses a data cable and USB debugging; Wi-Fi pairing
-works without either. Release agents include .NET, so you do not need to install the runtime.
+### 1. Enable Wi-Fi on the computer
 
-### 1. Install the desktop agent
+Use this fork’s desktop agent and companion apps. Upstream installers and releases have different transport options.
+Join the computer and each phone or tablet to the same Wi-Fi network. Open [local settings](http://127.0.0.1:8765),
+enable **General → Wi-Fi → Allow Wi-Fi panels**, save and restart the agent. Restart it again if the computer’s
+Wi-Fi address changes. The agent listens on private IPv4 addresses assigned to Wi-Fi at startup.
 
-**Windows 10/11 x64 or Windows 11 ARM64** — paste into a normal PowerShell window:
+### 2. Pair each device
 
-```powershell
-irm https://raw.githubusercontent.com/ersinkoc/phonebox/main/setup.ps1 | iex
-```
+Choose **Pair a phone over Wi-Fi**, scan the QR code and confirm the matching check code. Repeat with a fresh code
+for each device. All panels can stay connected together. In **Phones**, use the device IDs to tell identical models
+apart, name each panel and choose its pages. The arrow beside **Open on phone** lets you target specific devices.
+With no selection, all panels receive the page change.
 
-**Linux or macOS** — run as your own user:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/ersinkoc/phonebox/main/setup.sh | bash
-```
-
-Setup downloads the latest release, checks its SHA-256 checksum, offers missing dependencies and start-at-login,
-and opens the settings at <http://127.0.0.1:8765>. It can also install the Android app over USB.
-Run setup again to update or repair the installation while keeping settings and pairings.
-
-> **Windows signing:** release agents are still unsigned: SignPath Foundation accepted PhoneBox and test signing works, and releases are signed once its release certificate is issued.
-> SmartScreen or antivirus software may warn or block them. See the [code signing policy](#code-signing-policy)
-> and [installation warnings](docs/SETUP.md#quick-start). USB debugging should be authorized only on computers you trust.
-
-Read the scripts before running them: [Windows](setup.ps1) · [Linux/macOS](setup.sh).
-The [installation guide](docs/SETUP.md) covers options, dependencies, install paths, troubleshooting and uninstalling.
-
-### 2. Connect the phone
-
-| USB | Wi-Fi only |
-|---|---|
-| Enable **Developer options → USB debugging**, connect a data cable and accept the phone's authorization prompt. Let setup install the app, or use **Install the phone app** under **Settings → General → Phone connection** (shown when the phone doesn't have it). | Install the APK from the [latest release](https://github.com/ersinkoc/phonebox/releases/latest). Wi-Fi is off by default: open the settings page (tray icon, or `http://127.0.0.1:8765`), turn on **General → Wi-Fi & Tailscale → Let the phone connect without the USB cable**, click **Save**, then **Restart to apply** at the top. Choose **Pair a phone over Wi-Fi**, scan the pairing QR code and confirm the matching check code. |
-| Wakes and opens the panel on connection; supports app updates over adb. | No adb or developer options needed; tap the update notice on the panel to update the app over Wi-Fi. |
-
-The phone app is not in any app store; it comes only from this repository's releases. It runs on Android 5.0 and
-newer. An experimental iOS companion (SwiftUI, built from source with Xcode) is documented in
-[ios/PhoneBox](ios/PhoneBox/README.md); it has no releases and does not implement the Android-only panel features.
-
-For automatic USB/Wi-Fi fallback, enable Wi-Fi and connect the phone over USB once.
-[Connection details and Tailscale setup →](docs/SETUP.md#wi-fi--tailscale)
+The panels share a pairing key. Regenerating it requires pairing every device again. USB, cellular, Ethernet and
+Tailscale are unsupported for panel connections.
 
 ### 3. Make it yours
 
@@ -215,14 +190,13 @@ your computer can imitate the settings page.
 
 ## Security & privacy
 
-The desktop settings server listens on `127.0.0.1:8765`. USB reaches the agent through `adb reverse` on a loopback
-port of its own, over TLS pinned like Wi-Fi, with a key the phone app makes and the agent reads over adb.
-Optional Wi-Fi uses HTTPS on port 8766 with a pinned certificate and a paired key. Settings and pairing endpoints
+The desktop settings server listens on `127.0.0.1:8765`. Wi-Fi uses HTTPS on port 8766 by default
+with a pinned certificate and a paired key. Settings and pairing code creation
 stay local. The phone requests configured actions by ID; commands and integration credentials stay on the computer.
 
 PhoneBox has no telemetry, analytics or accounts of its own. Optional widgets and integrations contact external
 services for weather, quotas, GitHub and other data, and the agent checks GitHub for updates.
-Supported public feeds can fall back through the agent over USB when the phone has no internet.
+Supported public feeds can fall back through the agent over Wi-Fi when the phone has no internet.
 The [privacy policy](PRIVACY.md) lists outbound connections and how to disable them.
 Read the [security details](docs/GUIDE.md#security--privacy). To report a vulnerability, follow [SECURITY.md](SECURITY.md).
 

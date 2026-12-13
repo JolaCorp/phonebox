@@ -95,22 +95,19 @@ final class AgentClient {
 
         let (endpoints, knownWorkingHost) = orderedEndpoints()
         let baseGetTimeout: TimeInterval = timeout.map { min(8.0, max(1.5, $0)) } ?? 8.0
-        let multipleNonUSBHosts = computer.hosts.count > 1
+        let multipleHosts = computer.hosts.count > 1
 
-        // The cable first, then the last host that answered, then any remaining addresses from the pairing link.
-        // The relay at 127.0.0.1:8767 only listens while an authenticated USB pipe exists; otherwise the connection is
-        // refused at once and the Wi-Fi address is tried with no noticeable delay.
         for endpoint in endpoints {
             guard !isInvalidated, !Task.isCancelled else { return nil }
             guard let url = URL(string: "https://\(endpoint.host):\(endpoint.port)\(pathAndQuery)") else { continue }
             var request = URLRequest(url: url)
             request.httpMethod = upper
             // A POST can start a macro or toggle a switch: it gets the agent's long timeout, like on Android.
-            // For GETs across multiple non-USB hosts, cap probing of non-preferred hosts to 2.0 s so a stalled
-            // WireGuard/secondary interface fails over to LAN before the panel's 2.5 s request deadline.
+            // For GETs across multiple Wi-Fi hosts, cap probing of non-preferred hosts to 2.0 s so a stalled
+            // secondary address fails over to LAN before the panel's 2.5 s request deadline.
             if upper == "POST" {
                 request.timeoutInterval = 30
-            } else if multipleNonUSBHosts, !endpoint.isUSB, endpoint.host != knownWorkingHost {
+            } else if multipleHosts, endpoint.host != knownWorkingHost {
                 request.timeoutInterval = min(baseGetTimeout, 2.0)
             } else {
                 request.timeoutInterval = baseGetTimeout
@@ -121,9 +118,7 @@ final class AgentClient {
 
             do {
                 let (response, data) = try await pinned.data(for: request)
-                if !endpoint.isUSB {
-                    recordWorkingHost(endpoint.host)
-                }
+                recordWorkingHost(endpoint.host)
                 let status = response.statusCode
                 if !(100...599).contains(status) || (300..<400).contains(status) {
                     return AgentReply(
@@ -161,22 +156,17 @@ final class AgentClient {
         lock.unlock()
     }
 
-    /// The USB relay's loopback address, then the last working Wi-Fi/Tailscale host (if any), then remaining hosts.
-    private func orderedEndpoints() -> (endpoints: [(host: String, port: Int, isUSB: Bool)], lastWorkingHost: String?) {
+    /// Filter saved pairings too, including addresses from older agents.
+    private func orderedEndpoints() -> (endpoints: [(host: String, port: Int)], lastWorkingHost: String?) {
         lock.lock()
         let preferredHost = lastWorkingHost
         lock.unlock()
-
-        var list: [(host: String, port: Int, isUSB: Bool)] = [
-            (host: "127.0.0.1", port: Int(USBLink.proxyPort), isUSB: true)
-        ]
-        if let preferredHost, computer.hosts.contains(preferredHost) {
-            list.append((host: preferredHost, port: computer.port, isUSB: false))
+        var hosts = computer.hosts.filter(PairLink.isLocalAddress)
+        if let preferredHost, let index = hosts.firstIndex(of: preferredHost) {
+            hosts.remove(at: index)
+            hosts.insert(preferredHost, at: 0)
         }
-        for host in computer.hosts where host != preferredHost {
-            list.append((host: host, port: computer.port, isUSB: false))
-        }
-        return (list, preferredHost)
+        return (hosts.map { (host: $0, port: computer.port) }, preferredHost)
     }
 
     private func identify(_ request: inout URLRequest, token: String) {
@@ -261,12 +251,12 @@ final class AgentClient {
         return !invalidated && activeAnswers == startedAt
     }
 
-    /// Whether a paired computer answers on one of its Wi-Fi/Tailscale addresses with its own certificate and
-    /// accepts its token. The USB relay is left out: it belongs to the active computer's pairing.
+    /// Whether a paired computer answers on one of its Wi-Fi addresses with its own certificate and
+    /// accepts its token.
     private func answers(_ candidate: PairedComputer) async -> Bool {
         let session = PinnedSession(pin: candidate.fingerprint, timeout: 4)
         defer { session.invalidate() }
-        for host in candidate.hosts {
+        for host in candidate.hosts where PairLink.isLocalAddress(host) {
             guard !Task.isCancelled,
                   let url = URL(string: "https://\(host):\(candidate.port)/api/state") else { continue }
             var request = URLRequest(url: url)

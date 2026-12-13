@@ -20,7 +20,7 @@ struct Phone: Decodable, Identifiable, Equatable {
     }
 }
 
-/// Wi-Fi & Tailscale listener (`GET /api/lan`).
+/// Wi-Fi listener (`GET /api/lan`).
 struct LanStatus: Decodable, Equatable {
     let configured: Bool
     let active: Bool

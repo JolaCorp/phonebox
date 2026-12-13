@@ -999,23 +999,32 @@ public class LanTests
     public void VirtualAdaptersAreSkippedUnlessTheyCarryTheDefaultRoute(string desc, bool hasGateway, bool skip) =>
         Assert.Equal(skip, Lan.ShouldSkipAdapter(desc, hasGateway));
 
-    [Fact]
-    public void PrimaryLanAddressesPrecedeTunnelSecondaryLanAndTailscale()
-    {
-        var interfaces = new[]
-        {
-            new Lan.AdapterAddressInfo("utun0", "utun0", NetworkInterfaceType.Unknown, true, [IPAddress.Parse("172.29.82.15")]),
-            new Lan.AdapterAddressInfo("wg0", "WireGuard Tunnel", NetworkInterfaceType.Tunnel, true, [IPAddress.Parse("10.8.0.2")]),
-            new Lan.AdapterAddressInfo("tun0", "tun0", NetworkInterfaceType.Ethernet, true, [IPAddress.Parse("172.16.0.5")]),
-            new Lan.AdapterAddressInfo("tap0", "tap0", NetworkInterfaceType.Ethernet, true, [IPAddress.Parse("172.18.0.9")]),
-            new Lan.AdapterAddressInfo("utun10", "Tailscale Tunnel", NetworkInterfaceType.Tunnel, false, [IPAddress.Parse("100.64.1.20")]),
-            new Lan.AdapterAddressInfo("en1", "USB LAN", NetworkInterfaceType.Ethernet, false, [IPAddress.Parse("192.168.50.10")]),
-            new Lan.AdapterAddressInfo("en0", "Wi-Fi", NetworkInterfaceType.Wireless80211, true, [IPAddress.Parse("192.168.0.51")]),
-        };
+    [Theory]
+    [InlineData(NetworkInterfaceType.Wireless80211, "192.168.0.51", true)]
+    [InlineData(NetworkInterfaceType.Wireless80211, "10.0.0.1", true)]
+    [InlineData(NetworkInterfaceType.Wireless80211, "172.31.0.1", true)]
+    [InlineData(NetworkInterfaceType.Wireless80211, "100.64.1.20", false)]
+    [InlineData(NetworkInterfaceType.Wireless80211, "127.0.0.1", false)]
+    [InlineData(NetworkInterfaceType.Ethernet, "192.168.0.51", false)]
+    [InlineData(NetworkInterfaceType.Tunnel, "10.8.0.2", false)]
+    public void OnlyPrivateWifiAddressesAcceptPanels(NetworkInterfaceType type, string address, bool allowed) =>
+        Assert.Equal(allowed, Lan.IsPrivateWifi(type, IPAddress.Parse(address)));
 
-        Assert.Equal(
-            ["192.168.0.51", "172.29.82.15", "10.8.0.2", "172.16.0.5", "172.18.0.9", "192.168.50.10", "100.64.1.20"],
-            Lan.Addresses(interfaces));
+    [Fact]
+    public void StreamHeartbeatOnlyRefreshesItsOwnPhone()
+    {
+        PhoneRegistry.Touch("panelA", "Phone", "Wi-Fi", appVersion: "1.0");
+        PhoneRegistry.Touch("panelB", "Phone", "Wi-Fi", appVersion: "2.0");
+        PhoneRegistry.SetViewport("panelA", 640, 480);
+        var before = PhoneRegistry.All().Single(p => p.Id == "panelB");
+        var now = before.LastSeen + 1000;
+        PhoneRegistry.Heartbeat("panelA", now);
+        PhoneRegistry.Heartbeat("panelA", now - 1);
+        var a = PhoneRegistry.All().Single(p => p.Id == "panelA");
+        Assert.Equal(now, a.LastSeen);
+        Assert.Equal("1.0", a.AppVersion);
+        Assert.Equal(new PhoneViewport(640, 480), a.Viewport);
+        Assert.Equal(before, PhoneRegistry.All().Single(p => p.Id == "panelB"));
     }
 }
 

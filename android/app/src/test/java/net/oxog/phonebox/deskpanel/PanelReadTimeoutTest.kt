@@ -27,11 +27,9 @@ class PanelReadTimeoutTest {
     }
 
     @Test
-    fun usbLeavesTheWifiAttemptTimeInsideTheDeadline() {
-        // a 15 s deadline: a stalled tunnel gives up at 11 s, so Wi-Fi still has 4 s
-        assertEquals(11000, AgentLink.usbReadTimeout(15000))
-        // the usual 4 s request keeps its 4 s over USB, as before
-        assertEquals(AgentLink.REQUEST_READ_TIMEOUT, AgentLink.usbReadTimeout(AgentLink.REQUEST_READ_TIMEOUT))
-        assertEquals(AgentLink.REQUEST_READ_TIMEOUT, AgentLink.usbReadTimeout(6000))
+    fun pairingOnlyAcceptsPrivateWifiAddresses() {
+        assertEquals(true, AgentLink.PairLink.isLocalAddress("192.168.1.20"))
+        assertEquals(false, AgentLink.PairLink.isLocalAddress("100.64.0.1"))
+        assertEquals(false, AgentLink.PairLink.isLocalAddress("127.0.0.1"))
     }
 }

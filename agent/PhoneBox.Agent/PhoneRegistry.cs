@@ -4,7 +4,7 @@ namespace PhoneBox.Agent;
 
 public sealed record PhoneViewport(int Width, int Height);
 /// <param name="Engine">The WebView's Chromium milestone from its user agent, when the phone app sends it (#1255).</param>
-public sealed record PhoneSeen(string Id, string Model, long LastSeen, string Via, string? WebView = null, PhoneViewport? Viewport = null, int? Engine = null);
+public sealed record PhoneSeen(string Id, string Model, long LastSeen, string Via, string? WebView = null, PhoneViewport? Viewport = null, int? Engine = null, string? AppVersion = null);
 
 /// <summary>
 /// The phones that talk to this agent (they send X-PhoneBox-Device / X-PhoneBox-Model), so the settings can give each
@@ -16,14 +16,14 @@ public static class PhoneRegistry
     private static readonly ConcurrentDictionary<string, string?> Warned = new();
     private static readonly Lock WarningGate = new();
 
-    public static string? Touch(string? id, string? model, string via, string? webView = null, string? engine = null)
+    public static string? Touch(string? id, string? model, string via, string? webView = null, string? engine = null, string? appVersion = null)
     {
         if (string.IsNullOrWhiteSpace(id) || id.Length > 32 || !id.All(char.IsAsciiLetterOrDigit)) return null;
         model = string.IsNullOrWhiteSpace(model) ? "Android phone" : new string(model.Where(c => c >= ' ' && c <= '~').Take(40).ToArray());
         var normalized = WebViewDoctor.Normalize(webView);
         var major = WebViewDoctor.EngineMajor(engine);
-        var current = new PhoneSeen(id, model, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), via, normalized, Engine: major);
-        Seen.AddOrUpdate(id, current, (_, previous) => current with { Viewport = previous.Viewport });
+        var current = new PhoneSeen(id, model, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), via, normalized, Engine: major, AppVersion: appVersion);
+        Seen.AddOrUpdate(id, current, (_, previous) => current with { Viewport = previous.Viewport, AppVersion = appVersion ?? previous.AppVersion, LastSeen = Math.Max(previous.LastSeen, current.LastSeen) });
         var problem = WebViewDoctor.Diagnose(normalized, model, major);
         lock (WarningGate)
         {
@@ -33,6 +33,13 @@ public static class PhoneRegistry
         }
     }
 
+    // An open event stream can be the only traffic from this phone for minutes.
+    internal static void Heartbeat(string id, long now)
+    {
+        while (Seen.TryGetValue(id, out var previous) && previous.LastSeen < now)
+            if (Seen.TryUpdate(id, previous with { LastSeen = now }, previous)) return;
+    }
+
     internal static void SetViewport(string id, int? width, int? height)
     {
         if (width is not (>= 100 and <= 8192) || height is not (>= 100 and <= 8192)
@@ -40,6 +47,10 @@ public static class PhoneRegistry
         var viewport = new PhoneViewport(width.Value, height.Value);
         Seen.AddOrUpdate(id, current, (_, previous) => previous with { Viewport = viewport });
     }
+
+    internal static string[] Connected(long now) => Seen.Values
+        .Where(phone => phone.Via == "Wi-Fi" && now - phone.LastSeen < 15_000)
+        .Select(phone => phone.Id).Order().ToArray();
 
     public static IReadOnlyCollection<PhoneSeen> All() => Seen.Values.ToList();
 }

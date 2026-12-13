@@ -13,12 +13,11 @@ struct PanelView: UIViewRepresentable {
     let others: [PairedComputer]
     /// The user's own pick when this is another computer: asked now and then, and returned to once it answers.
     let preferred: PairedComputer?
-    let usb: USBLink
     let onSwitch: @MainActor (_ from: String, _ to: PairedComputer) -> Void
     let onSelect: @MainActor (_ id: String) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(computer: computer, others: others, preferred: preferred, usb: usb, onSwitch: onSwitch, onSelect: onSelect)
+        Coordinator(computer: computer, others: others, preferred: preferred, onSwitch: onSwitch, onSelect: onSelect)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -33,7 +32,6 @@ struct PanelView: UIViewRepresentable {
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         private let client: AgentClient
-        private let usb: USBLink
         private let schemeHandler: PanelSchemeHandler
         private let proxyHandler: PanelProxyHandler
         private let nativeBridge: PanelNativeBridge
@@ -47,14 +45,12 @@ struct PanelView: UIViewRepresentable {
             computer: PairedComputer,
             others: [PairedComputer],
             preferred: PairedComputer?,
-            usb: USBLink,
             onSwitch: @escaping @MainActor (_ from: String, _ to: PairedComputer) -> Void,
             onSelect: @escaping @MainActor (_ id: String) -> Void
         ) {
             let client = AgentClient(computer: computer, others: others, preferred: preferred, onSwitch: onSwitch)
             let key = UUID().uuidString
             self.client = client
-            self.usb = usb
             self.schemeHandler = PanelSchemeHandler(client: client)
             self.proxyHandler = PanelProxyHandler(client: client, bridgeKey: key)
             self.pairedComputers = [computer] + others
@@ -108,7 +104,6 @@ struct PanelView: UIViewRepresentable {
             webView.allowsLinkPreview = false
 
             self.webView = webView
-            usb.start()
             load(webView)
             return webView
         }
@@ -123,7 +118,6 @@ struct PanelView: UIViewRepresentable {
         func shutdown() {
             if let resumeObserver { NotificationCenter.default.removeObserver(resumeObserver) }
             resumeObserver = nil
-            usb.stop()
             proxyHandler.cancelAll()
             schemeHandler.cancelAll()
             client.invalidate()

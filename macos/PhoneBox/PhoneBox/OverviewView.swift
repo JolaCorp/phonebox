@@ -22,8 +22,9 @@ struct OverviewView: View {
             }
 
             Section("Phones") {
+                LabeledContent("Connected over Wi-Fi", value: String(agent.connectedPhones.count))
                 if agent.phones.isEmpty {
-                    Text("No phone has connected yet. Plug one in over USB, or pair one over Wi-Fi.")
+                    Text("No phone has connected yet. Pair each phone with its own Wi-Fi QR code.")
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(agent.phones) { phone in
@@ -33,9 +34,9 @@ struct OverviewView: View {
                 Button("Pair a Phone…") { section = .pair }
             }
 
-            Section("Wi-Fi & Tailscale") {
+            Section("Wi-Fi") {
                 if let lan = agent.lan {
-                    LabeledContent("Listening", value: lan.active ? "On, port \(lan.port)" : "Off (USB only)")
+                    LabeledContent("Listening", value: lan.active ? "On, port \(lan.port)" : "Off")
                     if lan.active {
                         LabeledContent("Addresses", value: lan.hosts.joined(separator: ", "))
                         if let code = lan.checkCode {
@@ -68,10 +69,13 @@ private struct PhoneRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Image(systemName: phone.via == "USB" ? "cable.connector" : "wifi")
+                Image(systemName: "wifi")
                     .foregroundStyle(.secondary)
                     .frame(width: 20)
-                Text(phone.title)
+                VStack(alignment: .leading) {
+                    Text(phone.title)
+                    Text(phone.id).font(.caption.monospaced()).foregroundStyle(.secondary)
+                }
                 Spacer()
                 if phone.isConnected(at: now) {
                     Text("Connected · \(phone.via ?? "")").foregroundStyle(.green)
