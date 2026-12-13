@@ -1,0 +1,29 @@
+workflow:
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+
+default:
+  tags: [arch-linux-android-phonebox]
+  before_script:
+    - test "$CI_PROJECT_ID" = 131 && test "$CI_RUNNER_ID" = 37
+    - test "$(uname -m)" = x86_64 && grep -qx ID=arch /etc/os-release
+    - test "$(id -un)" = binteca-phonebox-ci
+    - echo "$CI_COMMIT_SHA $CI_JOB_ID $CI_RUNNER_ID $(uname -sm)"
+    - export HOME="$CI_PROJECT_DIR/Harness" TMPDIR="$CI_PROJECT_DIR/Harness/tmp"
+    - mkdir -p "$TMPDIR"
+    - git archive HEAD | tar -x -C "$HOME"
+    - cd "$HOME"
+
+agent:
+  script:
+    - bash scripts/ci-arch.sh agent
+  artifacts:
+    paths: [Harness/agent-release.tar.gz, Harness/agent-release.sha256]
+    expire_in: 7 days
+
+android:
+  script:
+    - bash scripts/ci-arch.sh android
+  artifacts:
+    paths: [Harness/panel-debug.apk, Harness/panel-debug.sha256]
+    expire_in: 7 days
