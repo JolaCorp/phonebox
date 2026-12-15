@@ -1,8 +1,18 @@
 # PhoneBox Release Acceptance (`PREGOLIVE.md`)
 
-Release scope: **`io.binteca.phonebox`** (`adamId` `6842184618`, Team `7H64C3G53A`), **v0.1.0 (macOS build 5 accepted on device; iOS build 9 on App Store Connect; iOS build 10 archived & locally verified from `41ffeb0c` awaiting Xcode Apple Account re-auth for upload)** for **iOS** and **macOS**, plus **`PhoneBoxAgent 0.10.20`** (with Antigravity transient retry + parallel quota refresh) and **Android `0.10.20` (observed live over Wi-Fi prior to agent restart; USB `adb` detached so `dumpsys` unverified)**.
+Release scope: **`io.binteca.phonebox`** (`adamId` `6842184618`, Team `7H64C3G53A`), **v0.1.0 (macOS build 5 & iOS build 9 on App Store Connect; iOS build 11 & macOS build 6 awaiting Xcode Accounts re-auth on `Mac17,14`)** for **iOS** and **macOS**, plus **`PhoneBoxAgent 0.11.1`** (Wi-Fi, Tailscale, Tacete & WireGuard wireless-only transport on `Mac17,14`) and **Android `0.11.1 (76)` (awaiting WireGuard + GitLab Runner `#37` CI & Huawei install)**.
 
-## Automated Tests & Build Verification (2026-12-03, `Mac17,9`)
+## Wireless-Only + VPN Transport (`v0.11.1`, `5f033415`, 2026-12-15, `Mac17,14`)
+
+- [x] **Desktop Agent `.NET` tests (`5f033415`):** `dotnet test agent/PhoneBox.Agent.Tests/PhoneBox.Agent.Tests.csproj -c Release` (`SIGHUP=SIG_DFL`) — **`6,978/6,978` passed** (`0` failed, `0` skipped, `4 m 26 s`).
+- [x] **JS, release & script checks (`5f033415`):** `node --check` exit `0` on `i18n.js` & `main.js`; `python3 -B tools/check-release.py` PASS (`0.11.1; Android metadata; 163 widgets; 33 templates`, `25 interface variants`); `python3 -m unittest scripts/test_testflight_apple.py` (`5/5` OK).
+- [x] **Apple Swift & unsigned/ad-hoc checks (`5f033415`):** `swift test --package-path ios/PhoneBox/PhoneBoxKit` **`46/46` passed** (`0` failures, `0.008 s`); `ios/PhoneBox` unsigned `iOS Simulator` build `** BUILD SUCCEEDED **`; `macos/PhoneBox` ad-hoc sandboxed `PhoneBoxMacTests` **`13/13` passed** (`0` failures, `0.422 s`).
+- [x] **JCDS checks:** `jcds standards` PASS (`✓ phonebox conforms to the estate standard`); `jcds gitlab guard check` PASS (`✓ no secret files tracked`).
+- [x] **Rebuilt & verified live `osx-arm64` `PhoneBoxAgent 0.11.1` (`5f033415`):** Ad-hoc signed (`--identifier net.oxog.phonebox.agent`), installed at `~/Library/Application Support/PhoneBox/app/PhoneBoxAgent` (SHA-256 `5406dc671bf8230913dc34a57a6b3cd32e7ea08a12f6069d48ed143ff71302bb`), listening on `127.0.0.1:8765`, `192.168.0.167:8766` (Wi-Fi), and `100.115.54.52:8766` (Tailscale); `/api/info` confirms `version: "0.11.1"`, `wifiOnly: true`; `/api/lan` confirms `active: true`, `hosts: ["192.168.0.167","100.115.54.52"]`; `/api/settings` redacts `.lan.panelKey`; isolated smoke test (`~/Harness/agent-out/phonebox/wifi-vpn/smoke/verify.py`) verified TLS certificate pin, `/api/pair/start` -> `/api/pair/claim`, `GET /api/state` (`200 OK`) across both `192.168.0.167` and `100.115.54.52`, and `403` on mismatched device ID.
+- [ ] **GitLab Arch CI & Huawei `0.11.1 (76)` install (blocked on WireGuard):** `jcds gitlab doctor` timed out reaching `gitlab.binteca.io` (WireGuard `binteca` down); Huawei `7YZYD26618408999` remains on upstream-signed `0.10.20 (74)` until WireGuard is brought up and Runner `#37` `android` + `sign-android` produce `panel.apk`.
+- [ ] **Apple TestFlight `0.1.0` (`11` iOS / `6` macOS) upload (blocked on Xcode signing on `Mac17,14`):** `security find-identity -v -p codesigning` reports `0 valid identities found` and Xcode `IDEProvisioningTeams` is unset; awaiting operator Xcode Accounts sign-in for Team `7H64C3G53A`.
+
+## Historical Automated Tests & Build Verification (2026-12-03, `Mac17,9`)
 
 - [x] **Python release script tests (`8cf5485` & `5fdc921`):** `python3 -m unittest scripts/test_testflight_apple.py` — `5` tests passed (`OK`).
 - [x] **iOS Swift package tests (`8cf5485`, `8e919ff`, & `5fdc921`):** `swift test --package-path ios/PhoneBox/PhoneBoxKit` — `45` tests passed on `5fdc921` (`0` warnings with `-warnings-as-errors`), `0` failures (`0` unexpected).
