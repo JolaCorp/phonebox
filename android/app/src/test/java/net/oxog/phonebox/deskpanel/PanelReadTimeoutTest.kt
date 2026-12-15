@@ -53,9 +53,52 @@ class PanelReadTimeoutTest {
     }
 
     @Test
-    fun pairingOnlyAcceptsPrivateWifiAddresses() {
+    fun pairingAcceptsPrivateLanAndVpnAddresses() {
         assertEquals(true, AgentLink.PairLink.isLocalAddress("192.168.1.20"))
-        assertEquals(false, AgentLink.PairLink.isLocalAddress("100.64.0.1"))
+        assertEquals(true, AgentLink.PairLink.isLocalAddress("10.0.0.5"))
+        assertEquals(true, AgentLink.PairLink.isLocalAddress("172.29.82.15"))
+        assertEquals(true, AgentLink.PairLink.isLocalAddress("100.64.0.1"))
+        assertEquals(true, AgentLink.PairLink.isLocalAddress("100.115.54.52"))
+        assertEquals(true, AgentLink.PairLink.isLocalAddress("100.127.255.255"))
         assertEquals(false, AgentLink.PairLink.isLocalAddress("127.0.0.1"))
+        assertEquals(false, AgentLink.PairLink.isLocalAddress("8.8.8.8"))
+        assertEquals(false, AgentLink.PairLink.isLocalAddress("100.63.255.255"))
+        assertEquals(false, AgentLink.PairLink.isLocalAddress("100.128.0.1"))
+    }
+
+    @Test
+    fun routesPreferWifiForLocalSubnetAndVpnForTailscaleTaceteAndWireGuard() {
+        assertEquals(
+            listOf(AgentLink.TransportRoute.WIFI),
+            AgentLink.routesForHost("192.168.0.167", hasWifi = true, hasVpn = false, onLocalWifiSubnet = true)
+        )
+        assertEquals(
+            emptyList<AgentLink.TransportRoute>(),
+            AgentLink.routesForHost("100.115.54.52", hasWifi = true, hasVpn = false, onLocalWifiSubnet = false)
+        )
+        assertEquals(
+            listOf(AgentLink.TransportRoute.WIFI, AgentLink.TransportRoute.VPN),
+            AgentLink.routesForHost("192.168.0.167", hasWifi = true, hasVpn = true, onLocalWifiSubnet = true)
+        )
+        assertEquals(
+            listOf(AgentLink.TransportRoute.VPN, AgentLink.TransportRoute.WIFI),
+            AgentLink.routesForHost("172.29.82.15", hasWifi = true, hasVpn = true, onLocalWifiSubnet = false)
+        )
+        assertEquals(
+            listOf(AgentLink.TransportRoute.VPN),
+            AgentLink.routesForHost("100.115.54.52", hasWifi = true, hasVpn = true, onLocalWifiSubnet = false)
+        )
+        assertEquals(
+            listOf(AgentLink.TransportRoute.VPN),
+            AgentLink.routesForHost("100.115.54.52", hasWifi = false, hasVpn = true, onLocalWifiSubnet = false)
+        )
+        assertEquals(
+            listOf(AgentLink.TransportRoute.VPN),
+            AgentLink.routesForHost("172.29.82.15", hasWifi = false, hasVpn = true, onLocalWifiSubnet = false)
+        )
+        assertEquals(
+            emptyList<AgentLink.TransportRoute>(),
+            AgentLink.routesForHost("192.168.0.167", hasWifi = false, hasVpn = false, onLocalWifiSubnet = false)
+        )
     }
 }

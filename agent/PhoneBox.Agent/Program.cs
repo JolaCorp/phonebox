@@ -62,8 +62,8 @@ var orphanNotes = ReapOrphanAgentPorts(Port, lanCfg);
 // a port Windows reserves or another program holds would stop the whole agent when it starts listening: Wi-Fi stays off
 // instead, and Settings says why (/api/lan "portProblem")
 var lanPortProblem = lanCfg.Enabled && lanCfg.Port != Port ? Lan.PortProblem(lanCfg.Port) : null;
-var wifiHosts = Lan.Addresses();
-if (lanCfg.Enabled && wifiHosts.Count == 0) lanPortProblem = "no-wifi";
+var bindHosts = Lan.Addresses();
+if (lanCfg.Enabled && bindHosts.Count == 0) lanPortProblem = "no-wifi";
 var lanCert = lanCfg.Enabled && lanCfg.Port != Port && lanPortProblem is null ? Lan.Certificate(configDir) : null;
 var activeLanPort = lanCert is not null ? lanCfg.Port : (int?)null;
 var builder = WebApplication.CreateBuilder(new WebApplicationOptions
@@ -77,9 +77,9 @@ builder.WebHost.ConfigureKestrel(k =>
     // percent-encoded, fit in 16 KB
     k.Limits.MaxRequestLineSize = 16 * 1024;
     k.Listen(IPAddress.Loopback, Port);
-    // Only private Wi-Fi addresses may serve the companion.
+    // Only private Wi-Fi and VPN (Tailscale, Tacete, WireGuard) addresses may serve the companion.
     if (lanCert is not null)
-        foreach (var host in wifiHosts) k.Listen(IPAddress.Parse(host), lanCfg.Port, l => l.UseHttps(lanCert));
+        foreach (var host in bindHosts) k.Listen(IPAddress.Parse(host), lanCfg.Port, l => l.UseHttps(lanCert));
 });
 builder.Logging.ClearProviders();
 builder.Logging.AddFilter("Microsoft", LogLevel.Warning);
@@ -380,7 +380,7 @@ app.MapPost("/api/pair/start", (ConfigStore cfg, PairingCodes codes) =>
     if (!lan.Enabled || lanCert is null)
         return Results.Json(new { enabled = false, configured = lan.Enabled });
     var (code, expiresAt, attempt) = codes.Start(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-    var hosts = wifiHosts;
+    var hosts = Lan.AdvertisedAddresses(lan.ExtraHosts);
     var fingerprint = Lan.Fingerprint(lanCert);
     var link = PairingCodes.Link(Environment.MachineName, fingerprint, lanCfg.Port, hosts, code);
     return Results.Json(new
@@ -412,7 +412,7 @@ app.MapGet("/api/lan", (ConfigStore cfg) => Results.Json(new
         ? cfg.Get().Lan.Enabled && cfg.Get().Lan.Port != lanCfg.Port
         : cfg.Get().Lan.Enabled != (lanCert is not null) || (lanCert is not null && cfg.Get().Lan.Port != lanCfg.Port),
     portProblem = lanPortProblem,
-    hosts = wifiHosts,
+    hosts = Lan.AdvertisedAddresses(cfg.Get().Lan.ExtraHosts),
     fingerprint = lanCert is null ? null : Lan.Fingerprint(lanCert),
     // a new saved local port applies at the next start too (the page then waits for it there); a development agent
     // keeps its --port
@@ -1893,7 +1893,7 @@ if (!endpoint.FromArgument)
         HookPorts.Move(configDir, Port, HookPorts.Kinds(configStore.Get()), app.Logger)));
 }
 if (lanPortProblem == "no-wifi")
-    app.Logger.LogWarning("Connect to Wi-Fi and restart the agent to enable phone pairing.");
+    app.Logger.LogWarning("Connect to Wi-Fi, Tailscale, Tacete, or WireGuard and restart the agent to enable phone pairing.");
 else if (lanPortProblem is not null)
     app.Lifetime.ApplicationStarted.Register(() => app.Logger.LogWarning(
         "Wi-Fi is off: port {LanPort} could not be opened ({Problem}). Choose another port in Settings › Wi-Fi{Hint}",
@@ -2191,7 +2191,7 @@ public partial class Program
             port = lanPort,
             token = lan.Token,
             fingerprint = Lan.Fingerprint(lanCert),
-            hosts = Lan.Addresses(),
+            hosts = Lan.AdvertisedAddresses(lan.ExtraHosts),
             macs = WakeOnLan.LocalMacs(),
         });
     }
@@ -2220,7 +2220,7 @@ public partial class Program
             port = lanPort,
             token = id.Length == 0 ? lan.Token : Lan.DeviceToken(lan, id),
             fingerprint = Lan.Fingerprint(lanCert),
-            hosts = Lan.Addresses(),
+            hosts = Lan.AdvertisedAddresses(lan.ExtraHosts),
             macs = WakeOnLan.LocalMacs(),
         });
     }

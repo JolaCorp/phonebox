@@ -1461,15 +1461,15 @@ body.solo #general > h2, body.solo #general > .lead { display: none; }
         <div id="blockedPhoneList" style="margin-top:12px" hidden></div>
       </div>
       <div class="card" data-status="lan.enabled" data-area="system">
-        <h3 data-i18n="s.wifi.title">Wi-Fi</h3>
-        <div class="row" style="margin-bottom:8px"><label class="switch"><input type="checkbox" data-bind="lan.enabled"><span></span></label> <span data-i18n="s.wifi.enable">Allow Wi-Fi panels</span></div>
-        <p class="hint" style="margin:0 0 12px" data-i18n-html="s.wifi.lead">Connect the computer and phones to the same Wi-Fi network. Restart the agent after enabling Wi-Fi. Generate a fresh QR code for each phone and confirm the matching check code.</p>
+        <h3 data-i18n="s.wifi.title">Wi-Fi &amp; VPN</h3>
+        <div class="row" style="margin-bottom:8px"><label class="switch"><input type="checkbox" data-bind="lan.enabled"><span></span></label> <span data-i18n="s.wifi.enable">Allow Wi-Fi &amp; VPN panels</span></div>
+        <p class="hint" style="margin:0 0 12px" data-i18n-html="s.wifi.lead">Connect the computer and phones to the same Wi-Fi network, or connect both over Tailscale, Tacete, or WireGuard. Restart the agent after enabling. Generate a fresh QR code for each phone and confirm the matching check code.</p>
         <div class="grid2">
           <div class="field"><label data-i18n="s.wifi.port">Port</label><input type="number" min="1024" max="65535" data-bind="lan.port" data-type="int"></div>
           <div class="field"><label data-i18n="s.wifi.addresses">Addresses offered to the phone</label><div id="lanHosts" class="hint">—</div></div>
         </div>
 
-        <div class="row"><button class="btn primary" id="lanPair" data-i18n="s.wifi.pair">Pair a phone over Wi-Fi</button><button class="btn" id="lanRegen" data-i18n="s.wifi.newKey">New key (unpair phones)</button><span class="hint" id="lanStatus"></span></div>
+        <div class="row"><button class="btn primary" id="lanPair" data-i18n="s.wifi.pair">Pair a phone over Wi-Fi or VPN</button><button class="btn" id="lanRegen" data-i18n="s.wifi.newKey">New key (unpair phones)</button><span class="hint" id="lanStatus"></span></div>
       </div>
       <div class="card" data-area="system">
         <h3 data-i18n="s.localPort.title">Local port</h3>
@@ -1577,6 +1577,7 @@ body.solo #general > h2, body.solo #general > .lead { display: none; }
 <script src="../panel/locale-zz-clipboard.js"></script>
 <script src="../panel/locale-zz-ghnotes.js"></script>
 <script src="../panel/locale-zz-phoneapps.js"></script>
+<script src="../panel/locale-zz-wifiadb.js"></script>
 <script src="../panel/locale-zz-computernotifications.js"></script>
 <script src="../panel/locale-zz-tones.js"></script>
 <script src="../panel/locale-zz-appupdate.js"></script>
@@ -6530,7 +6531,7 @@ function renderLanStatus() {
     // saved as off: the agent refuses Wi-Fi requests at once, even though the port is only released by a restart
     : !lanInfo.configured ? t('s.wifi.off')
     // the port could not be opened when the agent started, so it left Wi-Fi off rather than stop
-    : lanInfo.portProblem === 'no-wifi' ? 'Connect this computer to Wi-Fi and restart the agent.'
+    : lanInfo.portProblem === 'no-wifi' ? 'Connect this computer to Wi-Fi, Tailscale, Tacete, or WireGuard and restart the agent.'
     : lanInfo.portProblem ? t({ reserved: 's.wifi.portReserved', 'in-use': 's.wifi.portInUse' }[lanInfo.portProblem] || 's.wifi.portFailed', { port: lanInfo.port })
     : lanInfo.active ? t('s.wifi.listening', { port: lanInfo.port }) : t('s.wifi.restartToListen');
 }
@@ -6570,7 +6571,7 @@ async function loadInfo() {
     $('webviewProblem').hidden = !i.webviewProblem;
     $('webviewProblem').replaceChildren(...(i.webviewProblem ? [icon('warn', 'm'), i.webviewProblem] : []));
     const lan = await (await fetch('/api/lan')).json();
-    $('lanHosts').textContent = lan.hosts.join(', ') || 'No private Wi-Fi address found';
+    $('lanHosts').textContent = lan.hosts.join(', ') || 'No Wi-Fi, Tailscale, Tacete, or WireGuard address found';
     lanInfo = lan;
     renderLanStatus();
     $('restartBtn').hidden = !lan.restartNeeded && !lan.localPortRestart;

@@ -98,8 +98,8 @@ struct UnpairedView: View {
 
     private var steps: some View {
         VStack(alignment: .leading, spacing: 12) {
-            step(1, "On the computer, open PhoneBox settings → Wi-Fi and switch on “Allow Wi-Fi panels”.")
-            step(2, "Choose “Pair a phone over Wi-Fi”. The settings page shows a QR code and a short check code.")
+            step(1, "On the computer, open PhoneBox settings → Wi-Fi & VPN and switch on “Allow Wi-Fi & VPN panels”.")
+            step(2, "Choose “Pair a phone over Wi-Fi or VPN”. The settings page shows a QR code and a short check code.")
             step(3, "Scan the QR code with this iPhone and confirm that the check code matches the one on the computer.")
         }
         .padding(16)
@@ -168,8 +168,8 @@ struct UnpairedView: View {
 
     private var footer: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("The iPhone must be on the same Wi-Fi network as the computer. iOS may ask for Local Network access the first time; allow it.")
-            Text("Pair over Wi-Fi. Android-only panel features (light and proximity sensors, phone battery, dictation, haptics, volume-key paging and forced landscape) are not implemented.")
+            Text("The iPhone must be on the same Wi-Fi network or connected via Tailscale, Tacete, or WireGuard. iOS may ask for Local Network access the first time; allow it.")
+            Text("Pair over Wi-Fi, Tailscale, Tacete, or WireGuard (no USB cable). Android-only panel features (light and proximity sensors, phone battery, dictation, haptics, volume-key paging and forced landscape) are not implemented.")
         }
         .font(.footnote)
         .foregroundStyle(.secondary)

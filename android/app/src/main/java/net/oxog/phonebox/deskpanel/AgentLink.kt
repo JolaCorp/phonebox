@@ -22,7 +22,7 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.X509TrustManager
 
-/** Each paired computer has a pinned certificate and a token. All panel traffic uses Wi-Fi. */
+/** Each paired computer has a pinned certificate and a token. All panel traffic uses Wi-Fi or VPN (Tailscale, Tacete, WireGuard). */
 class AgentLink(private val context: Context) {
 
     /** [transportUnknown]: the request may or may not have reached the computer (a POST whose write or answer was cut). */
@@ -44,7 +44,22 @@ class AgentLink(private val context: Context) {
     internal class Pc(val id: String, val name: String, val hosts: List<String>, val port: Int, val token: String, val macs: List<String> = emptyList()) {
         fun json(): JSONObject = JSONObject().put("id", id).put("name", name).put("hosts", JSONArray(hosts)).put("port", port).put("token", token)
             .put("macs", JSONArray(macs))
-        companion object {
+        internal enum class TransportRoute { WIFI, VPN }
+
+    companion object {
+        internal fun routesForHost(host: String, hasWifi: Boolean, hasVpn: Boolean, onLocalWifiSubnet: Boolean): List<TransportRoute> {
+            if (!hasWifi && !hasVpn) return emptyList()
+            if (PairLink.isCgnatAddress(host)) return if (hasVpn) listOf(TransportRoute.VPN) else emptyList()
+            val routes = ArrayList<TransportRoute>(2)
+            if (onLocalWifiSubnet) {
+                if (hasWifi) routes.add(TransportRoute.WIFI)
+                if (hasVpn) routes.add(TransportRoute.VPN)
+            } else {
+                if (hasVpn) routes.add(TransportRoute.VPN)
+                if (hasWifi) routes.add(TransportRoute.WIFI)
+            }
+            return routes
+        }
             fun from(j: JSONObject) = Pc(j.getString("id"), j.optString("name"),
                 j.getJSONArray("hosts").let { a -> (0 until a.length()).map { a.getString(it) } }, j.getInt("port"), j.getString("token"),
                 j.optJSONArray("macs")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList())
@@ -475,7 +490,7 @@ class AgentLink(private val context: Context) {
         }
     }
 
-    // Never fall back to the process default network, including after a Wi-Fi disconnect.
+    // Never fall back to bare cellular, including after a Wi-Fi or VPN disconnect.
     @Suppress("DEPRECATION")
     private fun wifiNetworks(): List<android.net.Network> {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
@@ -486,10 +501,51 @@ class AgentLink(private val context: Context) {
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun vpnNetworks(): List<android.net.Network> {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        return cm.allNetworks.filter { network ->
+            val caps = cm.getNetworkCapabilities(network) ?: return@filter false
+            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+        }
+    }
+
     internal fun wifiNetwork(): android.net.Network =
         wifiNetworks().firstOrNull() ?: throw java.io.IOException("Wi-Fi unavailable")
 
-    /** Over Wi-Fi to the active computer, or to [target] when a caller must reach one particular computer. */
+    private fun isOnLocalWifiSubnet(host: String): Boolean {
+        val parts = host.trim().split('.')
+        if (parts.size != 4) return false
+        val bytes = ByteArray(4)
+        for (i in 0 until 4) {
+            val n = parts[i].takeIf { it.isNotEmpty() && it.length <= 3 && it.all { c -> c in '0'..'9' } }?.toInt() ?: return false
+            if (n > 255) return false
+            bytes[i] = n.toByte()
+        }
+        val addr = java.net.InetAddress.getByAddress(bytes) as java.net.Inet4Address
+        return lanLinks().any { it.name.startsWith("wlan") && it.contains(addr) }
+    }
+
+    internal fun routesFor(host: String): List<TransportRoute> =
+        routesForHost(host, wifiNetworks().isNotEmpty(), vpnNetworks().isNotEmpty(), isOnLocalWifiSubnet(host))
+
+    internal fun openHttpsConnection(url: URL, route: TransportRoute): HttpsURLConnection = when (route) {
+        TransportRoute.WIFI -> wifiNetwork().openConnection(url) as HttpsURLConnection
+        TransportRoute.VPN -> {
+            if (vpnNetworks().isEmpty()) throw java.io.IOException("VPN unavailable")
+            url.openConnection() as HttpsURLConnection
+        }
+    }
+
+    internal fun createSocket(route: TransportRoute): java.net.Socket = when (route) {
+        TransportRoute.WIFI -> wifiNetwork().socketFactory.createSocket()
+        TransportRoute.VPN -> {
+            if (vpnNetworks().isEmpty()) throw java.io.IOException("VPN unavailable")
+            java.net.Socket()
+        }
+    }
+
+    /** Over Wi-Fi or VPN to the active computer, or to [target] when a caller must reach one particular computer. */
     private fun wifi(method: String, pathAndQuery: String, readTimeout: Int, body: ByteArray?, contentType: String?, target: Pc? = null,
                      headers: Map<String, String> = emptyMap()): Reply? {
         val pc = target ?: activePc() ?: return null
@@ -509,18 +565,21 @@ class AgentLink(private val context: Context) {
         // (preferredHost indexes the active computer's addresses, so another computer neither uses nor sets it)
         val order = hosts.indices.sortedBy { if (target == null && it == preferredHost) -1 else it }
         for (i in order) {
-            try {
-                val c = wifiNetwork().openConnection(URL("https://${hosts[i]}:$port$pathAndQuery")) as HttpsURLConnection
-                c.sslSocketFactory = f
-                c.hostnameVerifier = PINNED_HOSTNAME_VERIFIER // identity is the pinned certificate
-                c.connectTimeout = 1500
-                c.setRequestProperty("Authorization", "Bearer $token")
-                headers.forEach { (name, value) -> c.setRequestProperty(name, value) }
-                val r = send(c, method, readTimeout, body, contentType)
-                if (target == null) preferredHost = i
-                return r
-            } catch (e: Exception) {
-                // try the next address
+            val host = hosts[i]
+            for (routeChoice in routesFor(host)) {
+                try {
+                    val c = openHttpsConnection(URL("https://$host:$port$pathAndQuery"), routeChoice)
+                    c.sslSocketFactory = f
+                    c.hostnameVerifier = PINNED_HOSTNAME_VERIFIER // identity is the pinned certificate
+                    c.connectTimeout = 1500
+                    c.setRequestProperty("Authorization", "Bearer $token")
+                    headers.forEach { (name, value) -> c.setRequestProperty(name, value) }
+                    val r = send(c, method, readTimeout, body, contentType)
+                    if (target == null) preferredHost = i
+                    return r
+                } catch (e: Exception) {
+                    // try the next route or address
+                }
             }
         }
         // none answered: the computer may have another address on this network (a different Wi-Fi), look for it
@@ -748,22 +807,45 @@ class AgentLink(private val context: Context) {
          */
         val check: String get() = fingerprint.take(8).uppercase().chunked(4).joinToString(" ")
 
-        companion object {
+        internal enum class TransportRoute { WIFI, VPN }
+
+    companion object {
+        internal fun routesForHost(host: String, hasWifi: Boolean, hasVpn: Boolean, onLocalWifiSubnet: Boolean): List<TransportRoute> {
+            if (!hasWifi && !hasVpn) return emptyList()
+            if (PairLink.isCgnatAddress(host)) return if (hasVpn) listOf(TransportRoute.VPN) else emptyList()
+            val routes = ArrayList<TransportRoute>(2)
+            if (onLocalWifiSubnet) {
+                if (hasWifi) routes.add(TransportRoute.WIFI)
+                if (hasVpn) routes.add(TransportRoute.VPN)
+            } else {
+                if (hasVpn) routes.add(TransportRoute.VPN)
+                if (hasWifi) routes.add(TransportRoute.WIFI)
+            }
+            return routes
+        }
             private val FINGERPRINT = Regex("^[0-9a-f]{64}$")
             private val CODE = Regex("^[A-Za-z0-9_-]{16,64}$")
 
             /**
-             * Only the addresses the agent offers: private network (10/8, 172.16/12, 192.168/16) IPv4. A link pointing anywhere else is not a PhoneBox pairing link.
+             * Only the addresses the agent offers: private network (10/8, 172.16/12, 192.168/16) and Tailscale/Tacete
+             * (100.64/10) IPv4. A link pointing anywhere else is not a PhoneBox pairing link.
              */
             /** An IPv4 address or a DNS host name (letters, digits, '-' and '.'), as typed in the connection settings. */
             fun isHostName(host: String): Boolean =
                 host.length in 1..253 && Regex("^[A-Za-z0-9]([A-Za-z0-9-]{0,62})(\\.[A-Za-z0-9]([A-Za-z0-9-]{0,62}))*\\.?$").matches(host)
 
+            fun isCgnatAddress(host: String): Boolean {
+                val p = host.split('.')
+                if (p.size != 4) return false
+                val b = p.map { s -> s.toIntOrNull()?.takeIf { s.length in 1..3 && it in 0..255 } ?: return false }
+                return b[0] == 100 && b[1] in 64..127
+            }
+
             fun isLocalAddress(host: String): Boolean {
                 val p = host.split('.')
                 if (p.size != 4) return false
                 val b = p.map { s -> s.toIntOrNull()?.takeIf { s.length in 1..3 && it in 0..255 } ?: return false }
-                return b[0] == 10 || (b[0] == 172 && b[1] in 16..31) || (b[0] == 192 && b[1] == 168)
+                return b[0] == 10 || (b[0] == 172 && b[1] in 16..31) || (b[0] == 192 && b[1] == 168) || (b[0] == 100 && b[1] in 64..127)
             }
 
             /**
@@ -803,49 +885,51 @@ class AgentLink(private val context: Context) {
         val pinned = pinnedFactory(link.fingerprint)
         var problem: PairFailure = PairFailure.Unreachable(link.pc, link.hosts)
         for (host in link.hosts) {
-            var conn: HttpsURLConnection? = null // closed on every way out, a refused code and a wrong certificate included
-            try {
-                val c = wifiNetwork().openConnection(URL("https://$host:${link.port}/api/pair/claim")) as HttpsURLConnection
-                conn = c
-                c.instanceFollowRedirects = false
-                c.sslSocketFactory = pinned
-                c.hostnameVerifier = PINNED_HOSTNAME_VERIFIER // identity is the pinned certificate
-                c.connectTimeout = 3000
-                c.readTimeout = 8000
-                c.requestMethod = "POST"
-                c.doOutput = true
-                c.setRequestProperty("Content-Type", "application/json")
-                c.setRequestProperty("X-PhoneBox-Device", deviceId)
-                c.setRequestProperty("X-PhoneBox-Model", deviceModel)
-                c.outputStream.use { it.write(JSONObject().put("code", link.code).toString().toByteArray()) }
-                when (c.responseCode) {
-                    200 -> {}
-                    403 -> return PairFailure.CodeRejected(link.pc)
-                    else -> { problem = PairFailure.BadAnswer(link.pc, c.responseCode); continue }
+            for (routeChoice in routesFor(host)) {
+                var conn: HttpsURLConnection? = null // closed on every way out, a refused code and a wrong certificate included
+                try {
+                    val c = openHttpsConnection(URL("https://$host:${link.port}/api/pair/claim"), routeChoice)
+                    conn = c
+                    c.instanceFollowRedirects = false
+                    c.sslSocketFactory = pinned
+                    c.hostnameVerifier = PINNED_HOSTNAME_VERIFIER // identity is the pinned certificate
+                    c.connectTimeout = 3000
+                    c.readTimeout = 8000
+                    c.requestMethod = "POST"
+                    c.doOutput = true
+                    c.setRequestProperty("Content-Type", "application/json")
+                    c.setRequestProperty("X-PhoneBox-Device", deviceId)
+                    c.setRequestProperty("X-PhoneBox-Model", deviceModel)
+                    c.outputStream.use { it.write(JSONObject().put("code", link.code).toString().toByteArray()) }
+                    when (c.responseCode) {
+                        200 -> {}
+                        403 -> return PairFailure.CodeRejected(link.pc)
+                        else -> { problem = PairFailure.BadAnswer(link.pc, c.responseCode); continue }
+                    }
+                    val j = JSONObject(c.inputStream.bufferedReader().readText())
+                    if (!j.optString("fingerprint").equals(link.fingerprint, ignoreCase = true)) return PairFailure.WrongCertificate(link.pc)
+                    val hosts = j.optJSONArray("hosts")?.let { a -> (0 until a.length()).map { a.getString(it) } }
+                        ?.filter { PairLink.isLocalAddress(it) }?.takeIf { it.isNotEmpty() } ?: link.hosts
+                    // the name the user confirmed; only an entry for this very certificate is replaced, never one that
+                    // merely has the same name
+                    val reportedMacs = WakePacket.macsFrom(j.optJSONArray("macs"))
+                    synchronized(pcsLock) {
+                        // an empty report (an adapter briefly not eligible) must not wipe the MACs already stored for it
+                        val id = link.fingerprint.lowercase()
+                        val pc = Pc(id, link.pc, hosts, j.optInt("port", link.port), j.getString("token"),
+                            reportedMacs ?: pcs.firstOrNull { it.id == id }?.macs ?: emptyList())
+                        savePcs(pcs.filter { it.id != pc.id } + pc, pc.id)
+                        factory = null
+                        preferredHost = 0
+                    }
+                    return null
+                } catch (e: javax.net.ssl.SSLException) {
+                    problem = PairFailure.WrongCertificate(link.pc)
+                } catch (e: Exception) {
+                    // try the next route or address
+                } finally {
+                    conn?.disconnect()
                 }
-                val j = JSONObject(c.inputStream.bufferedReader().readText())
-                if (!j.optString("fingerprint").equals(link.fingerprint, ignoreCase = true)) return PairFailure.WrongCertificate(link.pc)
-                val hosts = j.optJSONArray("hosts")?.let { a -> (0 until a.length()).map { a.getString(it) } }
-                    ?.filter { PairLink.isLocalAddress(it) }?.takeIf { it.isNotEmpty() } ?: link.hosts
-                // the name the user confirmed; only an entry for this very certificate is replaced, never one that
-                // merely has the same name
-                val reportedMacs = WakePacket.macsFrom(j.optJSONArray("macs"))
-                synchronized(pcsLock) {
-                    // an empty report (an adapter briefly not eligible) must not wipe the MACs already stored for it
-                    val id = link.fingerprint.lowercase()
-                    val pc = Pc(id, link.pc, hosts, j.optInt("port", link.port), j.getString("token"),
-                        reportedMacs ?: pcs.firstOrNull { it.id == id }?.macs ?: emptyList())
-                    savePcs(pcs.filter { it.id != pc.id } + pc, pc.id)
-                    factory = null
-                    preferredHost = 0
-                }
-                return null
-            } catch (e: javax.net.ssl.SSLException) {
-                problem = PairFailure.WrongCertificate(link.pc)
-            } catch (e: Exception) {
-                // try the next address
-            } finally {
-                conn?.disconnect()
             }
         }
         return problem
@@ -863,7 +947,22 @@ class AgentLink(private val context: Context) {
         return SSLContext.getInstance("TLS").apply { init(null, arrayOf(tm), SecureRandom()) }.socketFactory
     }
 
+    internal enum class TransportRoute { WIFI, VPN }
+
     companion object {
+        internal fun routesForHost(host: String, hasWifi: Boolean, hasVpn: Boolean, onLocalWifiSubnet: Boolean): List<TransportRoute> {
+            if (!hasWifi && !hasVpn) return emptyList()
+            if (PairLink.isCgnatAddress(host)) return if (hasVpn) listOf(TransportRoute.VPN) else emptyList()
+            val routes = ArrayList<TransportRoute>(2)
+            if (onLocalWifiSubnet) {
+                if (hasWifi) routes.add(TransportRoute.WIFI)
+                if (hasVpn) routes.add(TransportRoute.VPN)
+            } else {
+                if (hasVpn) routes.add(TransportRoute.VPN)
+                if (hasWifi) routes.add(TransportRoute.WIFI)
+            }
+            return routes
+        }
         // Android pools HTTPS connections by the hostname verifier as well as the socket factory: a new lambda per
         // request means no reuse, and on Android 6 each new TLS connection costs descriptors until the app is killed
         // (#389, #508). Only for the pinned factories: the pinned certificate, not the host name, is the identity.
@@ -982,7 +1081,22 @@ internal class SearchBackOff {
         if (!found) misses++
     }
 
+    internal enum class TransportRoute { WIFI, VPN }
+
     companion object {
+        internal fun routesForHost(host: String, hasWifi: Boolean, hasVpn: Boolean, onLocalWifiSubnet: Boolean): List<TransportRoute> {
+            if (!hasWifi && !hasVpn) return emptyList()
+            if (PairLink.isCgnatAddress(host)) return if (hasVpn) listOf(TransportRoute.VPN) else emptyList()
+            val routes = ArrayList<TransportRoute>(2)
+            if (onLocalWifiSubnet) {
+                if (hasWifi) routes.add(TransportRoute.WIFI)
+                if (hasVpn) routes.add(TransportRoute.VPN)
+            } else {
+                if (hasVpn) routes.add(TransportRoute.VPN)
+                if (hasWifi) routes.add(TransportRoute.WIFI)
+            }
+            return routes
+        }
         const val FIRST_WAIT_MS = 45_000L
         const val LONGEST_WAIT_MS = 600_000L
 
@@ -1085,65 +1199,67 @@ class TrackpadSocket(private val link: AgentLink) {
         val f = link.getPinnedFactory(pin)
 
         for (host in hosts) {
-            var raw: java.net.Socket? = null
-            try {
-                raw = link.wifiNetwork().socketFactory.createSocket()
-                raw.tcpNoDelay = true
-                raw.connect(java.net.InetSocketAddress(host, port), 2000)
-                val s = f.createSocket(raw, host, port, true) as javax.net.ssl.SSLSocket
-                s.soTimeout = 3000
-                s.startHandshake()
+            for (routeChoice in link.routesFor(host)) {
+                var raw: java.net.Socket? = null
+                try {
+                    raw = link.createSocket(routeChoice)
+                    raw.tcpNoDelay = true
+                    raw.connect(java.net.InetSocketAddress(host, port), 2000)
+                    val s = f.createSocket(raw, host, port, true) as javax.net.ssl.SSLSocket
+                    s.soTimeout = 3000
+                    s.startHandshake()
 
-                val nonce = ByteArray(16).also { random.nextBytes(it) }
-                val secKey = b64(nonce)
-                val sha = java.security.MessageDigest.getInstance("SHA-1").digest((secKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray(Charsets.US_ASCII))
-                val expectedAccept = b64(sha)
+                    val nonce = ByteArray(16).also { random.nextBytes(it) }
+                    val secKey = b64(nonce)
+                    val sha = java.security.MessageDigest.getInstance("SHA-1").digest((secKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray(Charsets.US_ASCII))
+                    val expectedAccept = b64(sha)
 
-                val writer = java.io.BufferedWriter(java.io.OutputStreamWriter(s.outputStream, Charsets.US_ASCII))
-                writer.write("GET /api/trackpad HTTP/1.1\r\n")
-                writer.write("Host: $host:$port\r\n")
-                writer.write("Upgrade: websocket\r\n")
-                writer.write("Connection: Upgrade\r\n")
-                writer.write("Sec-WebSocket-Key: $secKey\r\n")
-                writer.write("Sec-WebSocket-Version: 13\r\n")
-                writer.write("X-PhoneBox-Device: ${link.deviceId}\r\n")
-                writer.write("Authorization: Bearer $token\r\n\r\n")
-                writer.flush()
+                    val writer = java.io.BufferedWriter(java.io.OutputStreamWriter(s.outputStream, Charsets.US_ASCII))
+                    writer.write("GET /api/trackpad HTTP/1.1\r\n")
+                    writer.write("Host: $host:$port\r\n")
+                    writer.write("Upgrade: websocket\r\n")
+                    writer.write("Connection: Upgrade\r\n")
+                    writer.write("Sec-WebSocket-Key: $secKey\r\n")
+                    writer.write("Sec-WebSocket-Version: 13\r\n")
+                    writer.write("X-PhoneBox-Device: ${link.deviceId}\r\n")
+                    writer.write("Authorization: Bearer $token\r\n\r\n")
+                    writer.flush()
 
-                val reader = java.io.BufferedReader(java.io.InputStreamReader(s.inputStream, Charsets.US_ASCII))
-                val status = reader.readLine() ?: throw java.io.IOException("No status")
-                if (!status.contains("101")) throw java.io.IOException("Upgrade failed: $status")
+                    val reader = java.io.BufferedReader(java.io.InputStreamReader(s.inputStream, Charsets.US_ASCII))
+                    val status = reader.readLine() ?: throw java.io.IOException("No status")
+                    if (!status.contains("101")) throw java.io.IOException("Upgrade failed: $status")
 
-                var hasAccept = false
-                while (true) {
-                    val line = reader.readLine() ?: break
-                    if (line.isEmpty()) break
-                    if (line.startsWith("Sec-WebSocket-Accept:", ignoreCase = true) && line.substringAfter(':').trim() == expectedAccept) {
-                        hasAccept = true
+                    var hasAccept = false
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Sec-WebSocket-Accept:", ignoreCase = true) && line.substringAfter(':').trim() == expectedAccept) {
+                            hasAccept = true
+                        }
                     }
-                }
-                if (!hasAccept) throw java.io.IOException("Sec-WebSocket-Accept mismatch")
-                s.soTimeout = 0
+                    if (!hasAccept) throw java.io.IOException("Sec-WebSocket-Accept mismatch")
+                    s.soTimeout = 0
 
-                synchronized(lock) {
-                    if (link.activePc()?.id != pin) {
-                        try { s.close() } catch (_: Exception) {}
-                        return
+                    synchronized(lock) {
+                        if (link.activePc()?.id != pin) {
+                            try { s.close() } catch (_: Exception) {}
+                            return
+                        }
+                        socket = s
+                        out = s.outputStream
                     }
-                    socket = s
-                    out = s.outputStream
+                    Thread({
+                        try {
+                            val input = s.inputStream
+                            val buf = ByteArray(64)
+                            while (input.read(buf) != -1) { /* ignore incoming websocket frames */ }
+                        } catch (_: Exception) {}
+                        close(s)
+                    }, "trackpad-ws-in").start()
+                    return
+                } catch (_: Exception) {
+                    try { raw?.close() } catch (_: Exception) {}
                 }
-                Thread({
-                    try {
-                        val input = s.inputStream
-                        val buf = ByteArray(64)
-                        while (input.read(buf) != -1) { /* ignore incoming websocket frames */ }
-                    } catch (_: Exception) {}
-                    close(s)
-                }, "trackpad-ws-in").start()
-                return
-            } catch (_: Exception) {
-                try { raw?.close() } catch (_: Exception) {}
             }
         }
     }

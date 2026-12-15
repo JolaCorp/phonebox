@@ -22,9 +22,9 @@ struct OverviewView: View {
             }
 
             Section("Phones") {
-                LabeledContent("Connected over Wi-Fi", value: String(agent.connectedPhones.count))
+                LabeledContent("Connected over Wi-Fi / VPN", value: String(agent.connectedPhones.count))
                 if agent.phones.isEmpty {
-                    Text("No phone has connected yet. Pair each phone with its own Wi-Fi QR code.")
+                    Text("No phone has connected yet. Pair each phone with its own Wi-Fi / VPN QR code.")
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(agent.phones) { phone in
@@ -34,7 +34,7 @@ struct OverviewView: View {
                 Button("Pair a Phone…") { section = .pair }
             }
 
-            Section("Wi-Fi") {
+            Section("Wi-Fi & VPN") {
                 if let lan = agent.lan {
                     LabeledContent("Listening", value: lan.active ? "On, port \(lan.port)" : "Off")
                     if lan.active {

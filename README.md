@@ -31,8 +31,8 @@
 </p>
 
 <p align="center"><b>Turn an old Android phone into a desk panel for your computer.</b><br>
-PC stats, AI coding sessions, music and touch controls over Wi-Fi.<br>
-Windows, Linux and macOS. No root, PhoneBox account or cloud service required.</p>
+PC stats, AI coding sessions, music and touch controls over Wi-Fi, Tailscale, Tacete, or WireGuard.<br>
+Windows, Linux and macOS. No root, USB cable, PhoneBox account or cloud service required.</p>
 
 <p align="center">
   <a href="https://ersinkoc.github.io/phonebox/"><b>Try the live demo</b></a> ·
@@ -75,24 +75,23 @@ answer Claude Code's and OpenCode's questions, or reply to Claude Code when a tu
 
 ## Quick start
 
-### 1. Enable Wi-Fi on the computer
+### 1. Enable Wi-Fi & VPN on the computer
 
 Use this fork’s desktop agent and companion apps. Upstream installers and releases have different transport options.
-Join the computer and each phone or tablet to the same Wi-Fi network. Open [local settings](http://127.0.0.1:8765),
-enable **General → Wi-Fi → Allow Wi-Fi panels**, save and restart the agent. Restart it again if the computer’s
-Wi-Fi address changes. The agent listens on private IPv4 addresses assigned to Wi-Fi at startup.
+Join the computer and each phone or tablet to the same Wi-Fi network, or connect both over **Tailscale**, **Tacete**, or **WireGuard**. Open [local settings](http://127.0.0.1:8765),
+enable **General → Wi-Fi & VPN → Allow Wi-Fi & VPN panels**, save and restart the agent. Restart it again if the computer’s
+Wi-Fi or VPN address changes. The agent listens on private Wi-Fi IPv4 addresses and active VPN tunnel addresses (Tailscale/Tacete `100.64.0.0/10`, WireGuard RFC 1918) at startup.
 
 ### 2. Pair each device
 
-Choose **Pair a phone over Wi-Fi**, scan the QR code and confirm the matching check code. Repeat with a fresh code
+Choose **Pair a phone over Wi-Fi or VPN**, scan the QR code and confirm the matching check code. Repeat with a fresh code
 for each device. All panels can stay connected together. In **Phones**, use the device IDs to tell identical models
 apart, name each panel and choose its pages. The arrow beside **Open on phone** lets you target specific devices.
 With no selection, all panels receive the page change.
 
 This build pairs each installation with its own credential. Disconnecting a phone leaves other individually
 paired devices online. Older apps using the shared key must pair again after a disconnect. Regenerating the
-Wi-Fi key resets every pairing. USB, cellular, Ethernet and
-Tailscale are unsupported for panel connections.
+Wi-Fi key resets every pairing. USB, wired Ethernet and bare cellular (without VPN) are unsupported for panel connections.
 
 ### 3. Make it yours
 

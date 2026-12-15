@@ -15,7 +15,7 @@ final class PairLinkTests: XCTestCase {
         XCTAssertEqual(link?.computerName, "Desk PC")
         XCTAssertEqual(link?.fingerprint, fingerprint)
         XCTAssertEqual(link?.port, 8766)
-        XCTAssertEqual(link?.hosts, ["192.168.1.20"])
+        XCTAssertEqual(link?.hosts, ["192.168.1.20", "100.101.102.103"])
         XCTAssertEqual(link?.code, "abcdefghijklmnop")
         XCTAssertEqual(link?.checkCode, "A1B2 C3D4")
     }
@@ -68,16 +68,33 @@ final class PairLinkTests: XCTestCase {
         }
     }
 
-    func testAcceptsOnlyTheDocumentedPrivateRanges() {
-        let accepted = ["10.0.0.1", "10.255.255.255", "172.16.0.1", "172.31.255.255", "192.168.1.1"]
-        let rejected = ["100.64.0.1", "100.127.255.255", "8.8.8.8", "172.15.0.1", "172.32.0.1", "192.169.1.1", "100.63.0.1", "100.128.0.1",
-                        "256.1.1.1", "1.2.3", "1.2.3.4.5", " 10.0.0.1", "10.0.0.01x", "localhost", ""]
+    func testAcceptsOnlyTheDocumentedPrivateAndVpnRanges() {
+        let accepted = ["10.0.0.1", "10.255.255.255", "172.16.0.1", "172.31.255.255", "192.168.1.1", "100.64.0.1", "100.127.255.255"]
+        let rejected = ["8.8.8.8", "172.15.0.1", "172.32.0.1", "192.169.1.1", "100.63.0.1", "100.128.0.1",
+                        "127.0.0.1", "256.1.1.1", "1.2.3", "1.2.3.4.5", " 10.0.0.1", "10.0.0.01x", "localhost", ""]
         for host in accepted {
             XCTAssertTrue(PairLink.isLocalAddress(host), "should accept \(host)")
         }
         for host in rejected {
             XCTAssertFalse(PairLink.isLocalAddress(host), "should reject \(host)")
         }
+    }
+
+    func testWirelessPathPolicyAllowsWifiAndVpnButRejectsBareCellularAndWired() {
+        XCTAssertTrue(WirelessPathPolicy.isAllowed(satisfied: true, usesWifi: true, usesVpnTunnel: false, usesWiredEthernet: false))
+        XCTAssertTrue(WirelessPathPolicy.isAllowed(satisfied: true, usesWifi: true, usesVpnTunnel: true, usesWiredEthernet: false))
+        XCTAssertTrue(WirelessPathPolicy.isAllowed(satisfied: true, usesWifi: false, usesVpnTunnel: true, usesWiredEthernet: false))
+        XCTAssertFalse(WirelessPathPolicy.isAllowed(satisfied: true, usesWifi: false, usesVpnTunnel: false, usesWiredEthernet: false))
+        XCTAssertFalse(WirelessPathPolicy.isAllowed(satisfied: true, usesWifi: false, usesVpnTunnel: false, usesWiredEthernet: true))
+        XCTAssertFalse(WirelessPathPolicy.isAllowed(satisfied: true, usesWifi: true, usesVpnTunnel: true, usesWiredEthernet: true))
+        XCTAssertFalse(WirelessPathPolicy.isAllowed(satisfied: false, usesWifi: true, usesVpnTunnel: true, usesWiredEthernet: false))
+
+        XCTAssertTrue(WirelessPathPolicy.isVpnInterfaceName("utun5"))
+        XCTAssertTrue(WirelessPathPolicy.isVpnInterfaceName("wg0"))
+        XCTAssertTrue(WirelessPathPolicy.isVpnInterfaceName("tailscale0"))
+        XCTAssertTrue(WirelessPathPolicy.isVpnInterfaceName("tacete0"))
+        XCTAssertFalse(WirelessPathPolicy.isVpnInterfaceName("en0"))
+        XCTAssertFalse(WirelessPathPolicy.isVpnInterfaceName("pdp_ip0"))
     }
 
     func testCheckCodeUsesTheFirstEightCharacters() {

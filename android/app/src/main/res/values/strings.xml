@@ -9,7 +9,7 @@
     <string name="pair_done">Paired with %1$s</string>
     <string name="pair_failed_title">Pairing did not work</string>
     <!-- %1$s is the computer's name, %2$s its addresses. -->
-    <string name="pair_failed_unreachable">Could not reach %1$s at %2$s. The phone and the computer must be on the same Wi-Fi network, and the computer\'s firewall must allow PhoneBox.</string>
+    <string name="pair_failed_unreachable">Could not reach %1$s at %2$s. The phone and the computer must be on the same Wi-Fi network or connected via Tailscale, Tacete, or WireGuard, and the computer\'s firewall must allow PhoneBox.</string>
     <string name="pair_failed_code">%1$s did not accept the code: it works once and for 5 minutes. Start pairing again on the computer.</string>
     <string name="pair_failed_answer">%1$s answered %2$d.</string>
     <string name="pair_failed_certificate">The computer has a different certificate than the QR code. Start pairing again.</string>
@@ -54,7 +54,7 @@
          accepts (401), and a send whose answer was lost (the text may be on the Mac). -->
     <string name="bridge_confirm_title">Send this text to the Mac\'s clipboard?</string>
     <string name="bridge_confirm_more">More text follows that is not shown (characters: %1$s, lines: %2$s).</string>
-    <string name="bridge_pair_again">The Mac no longer knows this phone: pair again over Wi-Fi.</string>
+    <string name="bridge_pair_again">The Mac no longer knows this phone: pair again over Wi-Fi or VPN.</string>
     <string name="bridge_send_unknown">No answer from the Mac: the text may have arrived. Check on the Mac before sending it again.</string>
     <string name="no_clock_app">No clock app found</string>
 </resources>

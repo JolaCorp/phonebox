@@ -11,7 +11,7 @@ the panel, its widgets and its translations.
 
 - macOS with Xcode 16 or newer (iOS 15+ simulator or device; this includes iPhone 8, whose latest iOS is 16)
 - [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`)
-- A Wi-Fi connection to the same private network as the desktop agent.
+- A Wi-Fi connection to the same private network as the desktop agent, or an active Tailscale, Tacete, or WireGuard VPN tunnel to the computer.
 
 ## Build
 
@@ -62,9 +62,9 @@ allowlist (panel header, read-only images, methods and traversal attempts), and 
 ## Pairing
 
 1. On the computer, open PhoneBox settings (tray icon, or <http://127.0.0.1:8765>) and turn on
-   **General → Wi-Fi → Allow Wi-Fi panels**, then Save and restart the
+   **General → Wi-Fi & VPN → Allow Wi-Fi & VPN panels**, then Save and restart the
    agent if asked.
-2. Choose **Pair a phone over Wi-Fi**. The settings page shows a QR code, the computer's name and a short
+2. Choose **Pair a phone over Wi-Fi or VPN**. The settings page shows a QR code, the computer's name and a short
    check code (the first 8 hex characters of the TLS certificate fingerprint, e.g. `A1B2 C3D4`).
 3. In the iOS app, tap **Scan the pairing QR code** and scan it. On the Simulator (no camera) use
    **Paste a pairing link** instead.
@@ -77,7 +77,7 @@ computer's name, addresses, port, certificate fingerprint and token in the iOS K
 expire after five minutes.
 
 iOS asks for **Local Network** access the first time; allow it, or every request to a LAN address fails.
-Private IPv4 addresses (10/8, 172.16/12, 192.168/16) are the only ones the app
+Private IPv4 addresses (10/8, 172.16/12, 192.168/16) and Tailscale/Tacete (100.64/10) are the only ones the app
 accepts from a pairing link.
 
 The panel's options button (top-right `⋯`) shows the paired computer, its fingerprint and check code, and offers **Forget this computer**, which deletes the Keychain item.
@@ -127,7 +127,7 @@ For several phones, generate a fresh single-use code on the computer for each on
   every 15 s and goes back to it once it answers. A dual-boot PC paired once from each operating system therefore
   follows whichever one is running. A request is never resent to another computer. The Android page overview is not
   implemented.
-- **Wi-Fi only.** Leaving Wi-Fi stops panel traffic until Wi-Fi returns.
+- **Wi-Fi and VPN (Tailscale, Tacete, WireGuard) only.** Leaving Wi-Fi without an active VPN stops panel traffic until Wi-Fi or a VPN returns; bare cellular, wired Ethernet, and USB are blocked.
 - **No live event stream.** The panel falls back to polling (`/agent/api/state`), so updates are slower than
   the Android stream, and features that rely on the stream (some spectrums, push events) update less often.
 - **Android bridge compatibility is selective.** The iOS panel exposes the app version, system 12/24-hour preference,

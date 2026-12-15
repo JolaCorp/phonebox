@@ -1163,15 +1163,45 @@ public class LanTests
         Assert.Equal(skip, Lan.ShouldSkipAdapter(desc, hasGateway));
 
     [Theory]
-    [InlineData(NetworkInterfaceType.Wireless80211, "192.168.0.51", true)]
-    [InlineData(NetworkInterfaceType.Wireless80211, "10.0.0.1", true)]
-    [InlineData(NetworkInterfaceType.Wireless80211, "172.31.0.1", true)]
-    [InlineData(NetworkInterfaceType.Wireless80211, "100.64.1.20", false)]
-    [InlineData(NetworkInterfaceType.Wireless80211, "127.0.0.1", false)]
-    [InlineData(NetworkInterfaceType.Ethernet, "192.168.0.51", false)]
-    [InlineData(NetworkInterfaceType.Tunnel, "10.8.0.2", false)]
-    public void OnlyPrivateWifiAddressesAcceptPanels(NetworkInterfaceType type, string address, bool allowed) =>
-        Assert.Equal(allowed, Lan.IsPrivateWifi(type, IPAddress.Parse(address)));
+    [InlineData(NetworkInterfaceType.Wireless80211, "en1", "Wi-Fi", "192.168.0.51", true)]
+    [InlineData(NetworkInterfaceType.Wireless80211, "en1", "Wi-Fi", "10.0.0.1", true)]
+    [InlineData(NetworkInterfaceType.Wireless80211, "en1", "Wi-Fi", "172.31.0.1", true)]
+    [InlineData(NetworkInterfaceType.Wireless80211, "en1", "Wi-Fi", "100.64.1.20", false)]
+    [InlineData(NetworkInterfaceType.Wireless80211, "en1", "Wi-Fi", "127.0.0.1", false)]
+    [InlineData(NetworkInterfaceType.Ethernet, "en0", "Ethernet", "192.168.0.51", false)]
+    [InlineData(NetworkInterfaceType.Ethernet, "en5", "USB LAN", "192.168.50.10", false)]
+    [InlineData(NetworkInterfaceType.Unknown, "utun5", "utun5", "100.115.54.52", true)]
+    [InlineData(NetworkInterfaceType.Tunnel, "tailscale0", "Tailscale Tunnel", "100.64.0.10", true)]
+    [InlineData(NetworkInterfaceType.Unknown, "tacete0", "Tacete Mesh", "100.64.0.20", true)]
+    [InlineData(NetworkInterfaceType.Unknown, "utun7", "utun7", "172.29.82.15", true)]
+    [InlineData(NetworkInterfaceType.Tunnel, "wg0", "WireGuard Tunnel", "10.8.0.2", true)]
+    [InlineData(NetworkInterfaceType.Unknown, "binteca", "binteca", "172.29.82.15", true)]
+    [InlineData(NetworkInterfaceType.Unknown, "docker0", "docker0", "172.17.0.1", false)]
+    [InlineData(NetworkInterfaceType.Ethernet, "br-abc123", "br-abc123", "172.18.0.1", false)]
+    [InlineData(NetworkInterfaceType.Tunnel, "utun5", "utun5", "169.254.1.1", false)]
+    [InlineData(NetworkInterfaceType.Tunnel, "utun5", "utun5", "8.8.8.8", false)]
+    public void OnlyWifiAndVpnTunnelAddressesAcceptPanels(NetworkInterfaceType type, string name, string desc, string address, bool allowed) =>
+        Assert.Equal(allowed, Lan.IsAllowedPanelAddress(name, desc, type, IPAddress.Parse(address)));
+
+    [Fact]
+    public void WifiAddressesPrecedeTailscaleTaceteAndWireGuardAndExcludeWiredAdapters()
+    {
+        var interfaces = new[]
+        {
+            new Lan.AdapterAddressInfo("en0", "Ethernet", NetworkInterfaceType.Ethernet, true, [IPAddress.Parse("192.168.0.10")]),
+            new Lan.AdapterAddressInfo("en5", "USB LAN", NetworkInterfaceType.Ethernet, false, [IPAddress.Parse("192.168.50.10")]),
+            new Lan.AdapterAddressInfo("docker0", "docker0", NetworkInterfaceType.Ethernet, false, [IPAddress.Parse("172.17.0.1")]),
+            new Lan.AdapterAddressInfo("utun7", "utun7", NetworkInterfaceType.Unknown, false, [IPAddress.Parse("172.29.82.15")]),
+            new Lan.AdapterAddressInfo("wg0", "WireGuard Tunnel", NetworkInterfaceType.Tunnel, false, [IPAddress.Parse("10.8.0.2")]),
+            new Lan.AdapterAddressInfo("utun5", "Tailscale Tunnel", NetworkInterfaceType.Unknown, false, [IPAddress.Parse("100.115.54.52")]),
+            new Lan.AdapterAddressInfo("tacete0", "Tacete", NetworkInterfaceType.Unknown, false, [IPAddress.Parse("100.64.0.20")]),
+            new Lan.AdapterAddressInfo("en1", "Wi-Fi", NetworkInterfaceType.Wireless80211, true, [IPAddress.Parse("192.168.0.167")]),
+        };
+
+        Assert.Equal(
+            ["192.168.0.167", "100.115.54.52", "100.64.0.20", "172.29.82.15", "10.8.0.2"],
+            Lan.Addresses(interfaces));
+    }
 
     [Fact]
     public void StreamHeartbeatOnlyRefreshesItsOwnPhone()

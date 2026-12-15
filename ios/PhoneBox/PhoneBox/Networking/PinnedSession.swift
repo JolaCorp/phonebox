@@ -2,6 +2,8 @@ import Foundation
 import Security
 import Network
 import CryptoKit
+import Darwin
+import PhoneBoxKit
 
 /// Evaluates the agent's self-signed TLS certificate by its SHA-256 pin and nothing else.
 ///
@@ -69,11 +71,13 @@ final class PinnedSession: @unchecked Sendable {
     private let session: URLSession
     private let monitor = NWPathMonitor()
     private var wifiAvailable: Bool?
+    private var nonWiredSatisfied = false
     private var waiting: [CheckedContinuation<Bool, Never>] = []
 
-    private func updateWifi(_ available: Bool) {
+    private func updateWifi(_ available: Bool, nonWiredSatisfied: Bool) {
         lock.lock()
         wifiAvailable = available
+        self.nonWiredSatisfied = nonWiredSatisfied
         let pending = waiting
         waiting.removeAll()
         let cancel = available ? [] : Array(activeTasks)
@@ -83,7 +87,7 @@ final class PinnedSession: @unchecked Sendable {
     }
 
     private func onWifi() async -> Bool {
-        await withCheckedContinuation { continuation in
+        let initial = await withCheckedContinuation { continuation in
             lock.lock()
             if let available = wifiAvailable {
                 lock.unlock()
@@ -93,6 +97,44 @@ final class PinnedSession: @unchecked Sendable {
                 lock.unlock()
             }
         }
+        if initial { return true }
+        lock.lock()
+        let canCheckVpn = !invalidated && nonWiredSatisfied
+        lock.unlock()
+        if canCheckVpn && Self.hasActiveVpnInterface() {
+            updateWifi(true, nonWiredSatisfied: true)
+            return true
+        }
+        return false
+    }
+
+    private static func hasActiveVpnInterface() -> Bool {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return false }
+        defer { freeifaddrs(first) }
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let ptr = cursor {
+            defer { cursor = ptr.pointee.ifa_next }
+            let flags = Int32(ptr.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_RUNNING) != 0,
+                  let addr = ptr.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let name = String(cString: ptr.pointee.ifa_name)
+            guard WirelessPathPolicy.isVpnInterfaceName(name) else { continue }
+            var hostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let result = getnameinfo(
+                addr,
+                socklen_t(addr.pointee.sa_len),
+                &hostBuffer,
+                socklen_t(hostBuffer.count),
+                nil,
+                0,
+                NI_NUMERICHOST
+            )
+            guard result == 0 else { continue }
+            let ip = String(cString: hostBuffer)
+            if PairLink.isLocalAddress(ip) { return true }
+        }
+        return false
     }
     private let lock = NSLock()
     private var invalidated = false
@@ -134,7 +176,7 @@ final class PinnedSession: @unchecked Sendable {
     init(pin: String, timeout: TimeInterval) {
         let delegate = PinnedTrustDelegate(pin: pin)
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.allowsCellularAccess = false
+        configuration.allowsCellularAccess = true
         configuration.timeoutIntervalForRequest = timeout
         configuration.timeoutIntervalForResource = max(timeout, 30)
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -143,8 +185,15 @@ final class PinnedSession: @unchecked Sendable {
         self.delegate = delegate
         self.session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         monitor.pathUpdateHandler = { [weak self] path in
-            self?.updateWifi(path.status == .satisfied && path.usesInterfaceType(.wifi)
-                && !path.usesInterfaceType(.other) && !path.usesInterfaceType(.wiredEthernet))
+            let vpnActive = path.usesInterfaceType(.other) || Self.hasActiveVpnInterface()
+            let nonWired = path.status == .satisfied && !path.usesInterfaceType(.wiredEthernet)
+            let allowed = WirelessPathPolicy.isAllowed(
+                satisfied: path.status == .satisfied,
+                usesWifi: path.usesInterfaceType(.wifi),
+                usesVpnTunnel: vpnActive,
+                usesWiredEthernet: path.usesInterfaceType(.wiredEthernet)
+            )
+            self?.updateWifi(allowed, nonWiredSatisfied: nonWired)
         }
         monitor.start(queue: DispatchQueue(label: "PhoneBox.WiFi"))
     }
@@ -207,7 +256,7 @@ final class PinnedSession: @unchecked Sendable {
             task.cancel()
         }
         monitor.cancel()
-        updateWifi(false)
+        updateWifi(false, nonWiredSatisfied: false)
         session.invalidateAndCancel()
     }
 }

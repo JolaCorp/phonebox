@@ -11,7 +11,7 @@ enum PairingError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case let .unreachable(computer, hosts):
-            return "Could not reach \(computer) at \(hosts.joined(separator: ", ")). Check that the computer is on the same Wi-Fi network, that Wi-Fi pairing is switched on, and that iOS allowed PhoneBox to use the local network."
+            return "Could not reach \(computer) at \(hosts.joined(separator: ", ")). Check that both devices are on the same Wi-Fi network or connected via Tailscale, Tacete, or WireGuard, that Wi-Fi & VPN pairing is switched on, and that iOS allowed PhoneBox to use the local network."
         case let .codeRejected(computer):
             return "\(computer) refused the one-time pairing code. A code works once and expires after five minutes; start pairing again on the computer."
         case let .badAnswer(computer, status):

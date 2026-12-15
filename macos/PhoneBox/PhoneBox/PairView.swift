@@ -1,7 +1,7 @@
 import CoreImage.CIFilterBuiltins
 import SwiftUI
 
-/// Pairing over Wi-Fi: asks the agent for a one-time pairing link and shows it as a QR code with the
+/// Pairing over Wi-Fi, Tailscale, Tacete, or WireGuard: asks the agent for a one-time pairing link and shows it as a QR code with the
 /// check code the phone must show too. The link itself is never displayed or copied.
 struct PairView: View {
     @EnvironmentObject private var agent: AgentController
@@ -51,8 +51,8 @@ struct PairView: View {
                     }
                     Button("New Code") { Task { await begin() } }
                 } else if let offer, !offer.enabled {
-                    Label("Wi-Fi is off", systemImage: "wifi.slash").font(.title3)
-                    Text("Turn on “Allow Wi-Fi panels” in Settings › General, then restart the agent.")
+                    Label("Wi-Fi & VPN is off", systemImage: "wifi.slash").font(.title3)
+                    Text("Turn on “Allow Wi-Fi & VPN panels” in Settings › General, then restart the agent.")
                         .multilineTextAlignment(.center)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: 440)

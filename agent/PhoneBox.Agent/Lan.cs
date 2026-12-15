@@ -7,9 +7,10 @@ using System.Security.Cryptography.X509Certificates;
 namespace PhoneBox.Agent;
 
 /// <summary>
-/// Wi-Fi access. Each phone pairs with a one-time QR code: it receives the PC's addresses, a device token and
-/// the SHA-256 fingerprint of a self-signed TLS certificate. Afterwards it talks HTTPS to the LAN port and
-/// trusts only that exact certificate (pinning), so nobody on the network can read or impersonate the agent.
+/// Wi-Fi and VPN (Tailscale, Tacete, WireGuard) access. Each phone pairs with a one-time QR code: it receives the
+/// PC's addresses, a device token and the SHA-256 fingerprint of a self-signed TLS certificate. Afterwards it talks
+/// HTTPS to the panel port and trusts only that exact certificate (pinning), so nobody on the network can read or
+/// impersonate the agent.
 /// </summary>
 public static class Lan
 {
@@ -163,25 +164,111 @@ public static class Lan
         return names;
     });
 
-    internal static bool IsPrivateWifi(NetworkInterfaceType type, IPAddress ip)
+    /// <summary>Snapshot of an up, non-loopback network adapter used to select Wi-Fi and VPN panel hosts.</summary>
+    internal readonly record struct AdapterAddressInfo(string Name, string Description, NetworkInterfaceType Type,
+        bool HasIpv4Gateway, IReadOnlyList<IPAddress> UnicastAddresses);
+
+    internal static bool IsPrivateIpv4(IPAddress ip)
     {
-        if (type != NetworkInterfaceType.Wireless80211 || ip.AddressFamily != AddressFamily.InterNetwork) return false;
+        if (ip.AddressFamily != AddressFamily.InterNetwork) return false;
         var b = ip.GetAddressBytes();
         return b[0] == 10 || (b[0] == 172 && b[1] is >= 16 and <= 31) || (b[0] == 192 && b[1] == 168);
     }
 
-    public static IReadOnlyList<string> Addresses()
+    internal static bool IsCgnatVpnIpv4(IPAddress ip)
     {
-        var hosts = new HashSet<string>();
+        if (ip.AddressFamily != AddressFamily.InterNetwork) return false;
+        var b = ip.GetAddressBytes();
+        return b[0] == 100 && b[1] is >= 64 and <= 127;
+    }
+
+    internal static bool IsPrivateWifi(NetworkInterfaceType type, IPAddress ip) =>
+        type == NetworkInterfaceType.Wireless80211 && IsPrivateIpv4(ip);
+
+    internal static bool IsExcludedVirtualName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        foreach (var prefix in new[]
+                 { "lo", "docker", "br-", "veth", "virbr", "podman", "cni", "cilium", "flannel", "bridge", "awdl", "llw", "anpi", "ap", "gif", "stf" })
+        {
+            if (name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
+    }
+
+    internal static bool IsVpnTunnelAdapter(string name, string description, NetworkInterfaceType type)
+    {
+        if (IsExcludedVirtualName(name) || ShouldSkipAdapter(description + " " + name, hasIpv4Gateway: false)) return false;
+        if (type == NetworkInterfaceType.Tunnel) return true;
+        foreach (var prefix in new[] { "utun", "wg", "tailscale", "tacete", "tun", "binteca" })
+        {
+            if (name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        var combined = description + " " + name;
+        foreach (var token in new[] { "wireguard", "tailscale", "tacete", "wintun", "headscale" })
+        {
+            if (combined.Contains(token, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
+    }
+
+    internal static bool IsAllowedPanelAddress(string name, string description, NetworkInterfaceType type, IPAddress ip)
+    {
+        if (type == NetworkInterfaceType.Wireless80211) return IsPrivateIpv4(ip);
+        if (IsVpnTunnelAdapter(name, description, type)) return IsPrivateIpv4(ip) || IsCgnatVpnIpv4(ip);
+        return false;
+    }
+
+    internal static (IReadOnlyList<string> Wifi, IReadOnlyList<string> Vpn) SplitAddresses(IEnumerable<AdapterAddressInfo> interfaces)
+    {
+        var wifi = new List<string>();
+        var cgnatVpn = new List<string>();
+        var privateVpn = new List<string>();
+        foreach (var ni in interfaces)
+        {
+            if (ni.Type == NetworkInterfaceType.Wireless80211)
+            {
+                foreach (var ip in ni.UnicastAddresses)
+                    if (IsPrivateIpv4(ip)) wifi.Add(ip.ToString());
+                continue;
+            }
+            if (!IsVpnTunnelAdapter(ni.Name, ni.Description, ni.Type)) continue;
+            foreach (var ip in ni.UnicastAddresses)
+            {
+                if (IsCgnatVpnIpv4(ip)) cgnatVpn.Add(ip.ToString());
+                else if (IsPrivateIpv4(ip)) privateVpn.Add(ip.ToString());
+            }
+        }
+        return (wifi.Distinct().ToList(), cgnatVpn.Concat(privateVpn).Distinct().ToList());
+    }
+
+    private static List<AdapterAddressInfo> SnapshotInterfaces()
+    {
+        var interfaces = new List<AdapterAddressInfo>();
         foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
         {
-            if (ni.OperationalStatus != OperationalStatus.Up) continue;
+            if (ni.OperationalStatus != OperationalStatus.Up || ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
             var type = MacWifi.Value.Contains(ni.Name) ? NetworkInterfaceType.Wireless80211 : ni.NetworkInterfaceType;
-            if (type != NetworkInterfaceType.Wireless80211) continue;
-            foreach (var entry in ni.GetIPProperties().UnicastAddresses)
-                if (IsPrivateWifi(type, entry.Address)) hosts.Add(entry.Address.ToString());
+            var props = ni.GetIPProperties();
+            var hasGateway = props.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork);
+            interfaces.Add(new AdapterAddressInfo(ni.Name, ni.Description, type, hasGateway,
+                props.UnicastAddresses.Select(ua => ua.Address).ToArray()));
         }
-        return hosts.ToList();
+        return interfaces;
+    }
+
+    public static IReadOnlyList<string> Addresses() => Addresses(SnapshotInterfaces());
+
+    internal static IReadOnlyList<string> Addresses(IEnumerable<AdapterAddressInfo> interfaces)
+    {
+        var (wifi, vpn) = SplitAddresses(interfaces);
+        return MergeAddresses(wifi, vpn, null);
+    }
+
+    public static IReadOnlyList<string> AdvertisedAddresses(IEnumerable<string>? extraHosts)
+    {
+        var (wifi, vpn) = SplitAddresses(SnapshotInterfaces());
+        return MergeAddresses(wifi, vpn, extraHosts);
     }
 
     /// <summary>

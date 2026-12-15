@@ -3,7 +3,7 @@
 A SwiftUI app around the PhoneBox desktop agent. The agent stays the engine; the app gives it a window, a menu
 bar item and native pairing.
 
-- **Overview**: agent status and version, connected Wi-Fi panels with their device IDs, Wi-Fi listener status.
+- **Overview**: agent status and version, connected Wi-Fi / VPN panels with their device IDs, Wi-Fi & VPN listener status.
 - **Pair a Phone**: asks the agent for a one-time pairing link and shows it as a QR code with the check code.
   Use a new code for each phone. The link is never displayed or copied, and leaving the screen withdraws the code.
 - **Settings**: the agent's own settings page inside the window. Links to other sites open in the browser.

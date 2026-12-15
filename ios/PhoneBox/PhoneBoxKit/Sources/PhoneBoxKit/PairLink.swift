@@ -74,7 +74,7 @@ public struct PairLink: Equatable, Identifiable, Sendable {
         self.code = code
     }
 
-    /// The real addresses the agent offers: private network (10/8, 172.16/12, 192.168/16) IPv4. Anything else is not a PhoneBox pairing host.
+    /// The real addresses the agent offers: private network (10/8, 172.16/12, 192.168/16) and Tailscale/Tacete (100.64/10) IPv4. Anything else is not a PhoneBox pairing host.
     public static func isLocalAddress(_ host: String) -> Bool {
         let parts = host.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 4 else { return false }
@@ -89,6 +89,7 @@ public struct PairLink: Equatable, Identifiable, Sendable {
         return octets[0] == 10
             || (octets[0] == 172 && (16...31).contains(octets[1]))
             || (octets[0] == 192 && octets[1] == 168)
+            || (octets[0] == 100 && (64...127).contains(octets[1]))
     }
 
     /// Drops control characters and keeps at most 64 characters, like the Android app's name filter.
