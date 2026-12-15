@@ -12,7 +12,7 @@ namespace PhoneBox.Agent;
 /// <see cref="UsbLink"/>). When a phone is newly plugged in, wakes it and opens the panel
 /// (unless Settings › Display › open on connect is off).
 /// </summary>
-public sealed class AdbReverse(ConfigStore cfg, ILogger<AdbReverse> log, AgentEndpoint? endpoint = null, UsbLink? usb = null,
+public sealed partial class AdbReverse(ConfigStore cfg, ILogger<AdbReverse> log, AgentEndpoint? endpoint = null, UsbLink? usb = null,
     IHostApplicationLifetime? lifetime = null, AdbAutoConnect? auto = null) : BackgroundService
 {
     public const string PanelActivity = "net.oxog.phonebox.deskpanel/.MainActivity";
@@ -117,6 +117,19 @@ public sealed class AdbReverse(ConfigStore cfg, ILogger<AdbReverse> log, AgentEn
     /// <summary>Attached devices that haven't accepted this computer's adb key yet ("unauthorized"), for the settings page.</summary>
     public string[] Unauthorized => _unauthorized;
 
+    internal AdbDeviceNames Names { get; init; } = new();
+
+    /// <summary>
+    /// One entry per attached phone for the settings page (#951), with the names read so far; starts reading the missing ones
+    /// in the background (see <see cref="AdbDeviceNames"/>), so the first answer may have serials alone.
+    /// </summary>
+    internal DeviceEntry[] DeviceEntries()
+    {
+        var all = _all;
+        Names.Observe(ResolveAdb(), all);
+        return AdbDeviceNames.Group(all, Names.Snapshot(), cfg.Get().DeviceSerial);
+    }
+
     /// <summary>
     /// Whether the agent uses this attached device now, by the same rule as its own round (<see cref="AdbAutoConnect.Choose"/>):
     /// "Phone to use" naming a remembered phone's serial number, its USB / Wi-Fi choice and its Wi-Fi connection all count.
@@ -162,12 +175,25 @@ public sealed class AdbReverse(ConfigStore cfg, ILogger<AdbReverse> log, AgentEn
     /// True for a minute after Windows starts ending the session (shutdown, restart, sign-out). A process started then
     /// can't initialize, and Windows shows "adb.exe - Application Error (0xc0000142)" for it (#179), so no adb is
     /// started. Windows sends no event when a shutdown is cancelled (an app refused to close); if the agent is still
-    /// running after the minute, the session went on, and adb runs again.
+    /// running after the minute, the session went on, and adb runs again. Also true for as long as Windows itself says
+    /// the session is shutting down (SM_SHUTTINGDOWN, <see cref="ShuttingDown"/>): the SessionEnding event can reach this
+    /// process after the first adb has already been started or has lost its server (#1658).
     /// </summary>
     internal static bool SessionEnding
     {
-        get { var since = Interlocked.Read(ref _endingSince); return since != 0 && Clock() - since < EndingWindowMs; }
+        get
+        {
+            var since = Interlocked.Read(ref _endingSince);
+            return (since != 0 && Clock() - since < EndingWindowMs) || ShuttingDown();
+        }
     }
+
+    /// <summary>Whether Windows reports the session as shutting down; a seam for the tests. Always false elsewhere.</summary>
+    internal static Func<bool> ShuttingDown { get; set; } = SystemShuttingDown;
+
+    private static bool SystemShuttingDown() => OperatingSystem.IsWindows() && GetSystemMetrics(0x2000 /* SM_SHUTTINGDOWN */) != 0;
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
 
     internal static void MarkSessionEnding() => Interlocked.Exchange(ref _endingSince, Math.Max(1, Clock()));
     internal static Func<long> Clock { get; set; } = () => Environment.TickCount64;
@@ -184,10 +210,21 @@ public sealed class AdbReverse(ConfigStore cfg, ILogger<AdbReverse> log, AgentEn
     /// </summary>
     internal TimeSpan RuleCheckInterval { get; init; } = TimeSpan.FromSeconds(60);
     internal TimeSpan PollInterval { get; init; } = TimeSpan.FromSeconds(4);
+    /// <summary>
+    /// How long to wait after the adb server's tracker connection is lost before asking adb anything: when the loss is
+    /// Windows ending the session (it kills the adb server first), the SessionEnding event or SM_SHUTTINGDOWN may not be
+    /// set yet, and "adb devices" would start a new server that cannot initialize (#1658). Only after a lost tracker.
+    /// </summary>
+    internal TimeSpan TrackerLossGrace { get; init; } = TimeSpan.FromSeconds(1);
     internal TimeSpan TrackHandshakeTimeout { get; init; } = TimeSpan.FromSeconds(8);
     internal TimeSpan TrackHealthInterval { get; init; } = TimeSpan.FromMinutes(1);
     internal Func<IPEndPoint?> ResolveTrackEndpoint { get; init; } = AdbServerEndpoint;
     internal Func<IPEndPoint, CancellationToken, Task<Stream>>? ConnectTrackServer { get; init; }
+    /// <summary>
+    /// Starts the local adb server in its own transient systemd user scope on Linux so stopping, restarting or updating
+    /// phonebox.service does not kill the shared adb daemon under systemd's default KillMode=control-group.
+    /// </summary>
+    internal Func<string, CancellationToken, Task> StartDetachedServer { get; init; } = StartDetachedServerAsync;
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
@@ -206,9 +243,11 @@ public sealed class AdbReverse(ConfigStore cfg, ILogger<AdbReverse> log, AgentEn
         Task<(string Serial, string State)[]?>? pendingTrackRead = null;
         (string Serial, string State)[]? trackedDevices = null;
         long validateTrackerAt = 0;
+        var trackerLost = false; // a tracker was open and has been closed since: the next fallback round waits a moment first
 
         async Task CloseTrackerAsync()
         {
+            if (trackStream is not null) trackerLost = true;
             try { trackCts?.Cancel(); }
             catch (ObjectDisposedException) { }
             trackStream?.Dispose();
@@ -253,6 +292,19 @@ public sealed class AdbReverse(ConfigStore cfg, ILogger<AdbReverse> log, AgentEn
 
         async Task DelayNextRoundAsync() => await Task.Delay(PollInterval, rounds.Token);
 
+        // The round without a tracker ("adb devices" starts a server when none runs). Right after a tracker was lost it waits
+        // a moment and looks at the session again, because the loss may be Windows ending the session (#1658).
+        async Task<bool> FallbackRoundAsync()
+        {
+            if (trackerLost)
+            {
+                trackerLost = false;
+                await Task.Delay(TrackerLossGrace, rounds.Token);
+            }
+            if (SessionEnding) return false;
+            return await RunRoundAsync(prelisted: null);
+        }
+
         bool TryFindAdb(out string? adbExe)
         {
             try
@@ -284,7 +336,7 @@ public sealed class AdbReverse(ConfigStore cfg, ILogger<AdbReverse> log, AgentEn
                 if (endpoint is null)
                 {
                     await CloseTrackerAsync();
-                    await RunRoundAsync(prelisted: null);
+                    await FallbackRoundAsync();
                     await DelayNextRoundAsync();
                     continue;
                 }
@@ -299,7 +351,7 @@ public sealed class AdbReverse(ConfigStore cfg, ILogger<AdbReverse> log, AgentEn
                 if (preflightAdb is null)
                 {
                     await CloseTrackerAsync();
-                    await RunRoundAsync(prelisted: null);
+                    await FallbackRoundAsync();
                     await DelayNextRoundAsync();
                     continue;
                 }
@@ -309,6 +361,7 @@ public sealed class AdbReverse(ConfigStore cfg, ILogger<AdbReverse> log, AgentEn
                     try
                     {
                         (trackStream, trackCts, trackedDevices) = await OpenTrackerAsync(endpoint, rounds.Token);
+                        trackerLost = false;
                         Recheck();
                         Watchdog.Answered();
                         validateTrackerAt = Environment.TickCount64 + (long)TrackHealthInterval.TotalMilliseconds;
@@ -331,8 +384,11 @@ public sealed class AdbReverse(ConfigStore cfg, ILogger<AdbReverse> log, AgentEn
                     }
                     catch (Exception ex) when (ex is IOException or SocketException)
                     {
+                        // the connect failed: the server may be gone because the session is ending, so the grace applies here too
+                        trackerLost = true;
                         await CloseTrackerAsync();
-                        await RunRoundAsync(prelisted: null);
+                        if (ex is SocketException && !_stopping) await StartDetachedServer(preflightAdb, rounds.Token);
+                        await FallbackRoundAsync();
                         await DelayNextRoundAsync();
                         continue;
                     }
@@ -968,6 +1024,10 @@ public sealed class AdbReverse(ConfigStore cfg, ILogger<AdbReverse> log, AgentEn
             {
                 await SyncSessionAsync(ct, force: true);
             }
+            else if (await HoldWhileLockedAsync(device, ct))
+            {
+                // a locked Windows session with the option on: the phone is not lit (see WindowsSessionPolicy)
+            }
             else
             {
                 await LightPanel(device, adb, why, ct);
@@ -1178,6 +1238,7 @@ public sealed class AdbReverse(ConfigStore cfg, ILogger<AdbReverse> log, AgentEn
         var devices = DevicesOf(entries);
         if (_restarted) { _restarted = false; log.LogInformation("adb server answers again after the restart"); }
         _all = devices;
+        Names.Retain(devices); // a serial that left takes its name with it, whether or not a settings page is open
         usb?.Attached(devices); // before Retain below drops an unchosen Wireless-debugging phone's key
         _unauthorized = entries.Where(e => e.State == "unauthorized").Select(e => e.Serial).ToArray();
         await ReadHwSerialsAsync(adb, devices, ct);
@@ -1326,6 +1387,10 @@ public sealed class AdbReverse(ConfigStore cfg, ILogger<AdbReverse> log, AgentEn
             if (cfg.Get().Display.FollowComputerLock && OperatingSystem.IsMacOS())
             {
                 await SyncSessionAsync(ct, force: true);
+            }
+            else if (await HoldWhileLockedAsync(d, ct))
+            {
+                // a locked Windows session with the option on: the phone is not lit (see WindowsSessionPolicy)
             }
             else if (cfg.Get().Display.OpenOnConnect)
             {
@@ -1610,6 +1675,39 @@ public sealed class AdbReverse(ConfigStore cfg, ILogger<AdbReverse> log, AgentEn
         catch (IOException) { }
         catch (TimeoutException) { return (map, true); }
         return (map, false);
+    }
+
+    /// <summary>
+    /// Builds a <c>systemd-run --user --scope</c> invocation to start the local adb server outside the agent's systemd
+    /// service cgroup. Returns null outside Linux, when not running under systemd (<c>INVOCATION_ID</c> unset), or when
+    /// <c>systemd-run</c> is absent.
+    /// </summary>
+    internal static ProcessStartInfo? DetachedServerStartInfo(string adb, string? systemdRun, string? invocationId, bool isLinux)
+    {
+        if (!isLinux || string.IsNullOrEmpty(invocationId) || string.IsNullOrEmpty(systemdRun)) return null;
+        var psi = new ProcessStartInfo(systemdRun);
+        psi.ArgumentList.Add("--user");
+        psi.ArgumentList.Add("--scope");
+        psi.ArgumentList.Add("--quiet");
+        psi.ArgumentList.Add("--collect");
+        psi.ArgumentList.Add("--description=adb server");
+        psi.ArgumentList.Add("--");
+        psi.ArgumentList.Add(adb);
+        psi.ArgumentList.Add("start-server");
+        return psi;
+    }
+
+    internal static Task StartDetachedServerAsync(string adb, CancellationToken ct) =>
+        StartDetachedServerCoreAsync(adb, FirstExisting("/usr/bin/systemd-run", "/bin/systemd-run", "/run/current-system/sw/bin/systemd-run"),
+            Environment.GetEnvironmentVariable("INVOCATION_ID"), OperatingSystem.IsLinux(), ct);
+
+    internal static async Task StartDetachedServerCoreAsync(string adb, string? systemdRun, string? invocationId,
+        bool isLinux, CancellationToken ct)
+    {
+        if (SessionEnding) return;
+        if (DetachedServerStartInfo(adb, systemdRun, invocationId, isLinux) is not { } psi) return;
+        try { await ToolProcess.RunAsync(psi, TimeSpan.FromSeconds(8), ct); }
+        catch (Exception ex) when (ex is IOException or TimeoutException or System.ComponentModel.Win32Exception) { }
     }
 
     internal static Task<string> Adb(string adb, string args, CancellationToken ct, bool anyExit = false) =>

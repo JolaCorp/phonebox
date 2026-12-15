@@ -44,22 +44,7 @@ class AgentLink(private val context: Context) {
     internal class Pc(val id: String, val name: String, val hosts: List<String>, val port: Int, val token: String, val macs: List<String> = emptyList()) {
         fun json(): JSONObject = JSONObject().put("id", id).put("name", name).put("hosts", JSONArray(hosts)).put("port", port).put("token", token)
             .put("macs", JSONArray(macs))
-        internal enum class TransportRoute { WIFI, VPN }
-
-    companion object {
-        internal fun routesForHost(host: String, hasWifi: Boolean, hasVpn: Boolean, onLocalWifiSubnet: Boolean): List<TransportRoute> {
-            if (!hasWifi && !hasVpn) return emptyList()
-            if (PairLink.isCgnatAddress(host)) return if (hasVpn) listOf(TransportRoute.VPN) else emptyList()
-            val routes = ArrayList<TransportRoute>(2)
-            if (onLocalWifiSubnet) {
-                if (hasWifi) routes.add(TransportRoute.WIFI)
-                if (hasVpn) routes.add(TransportRoute.VPN)
-            } else {
-                if (hasVpn) routes.add(TransportRoute.VPN)
-                if (hasWifi) routes.add(TransportRoute.WIFI)
-            }
-            return routes
-        }
+        companion object {
             fun from(j: JSONObject) = Pc(j.getString("id"), j.optString("name"),
                 j.getJSONArray("hosts").let { a -> (0 until a.length()).map { a.getString(it) } }, j.getInt("port"), j.getString("token"),
                 j.optJSONArray("macs")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList())
@@ -807,22 +792,7 @@ class AgentLink(private val context: Context) {
          */
         val check: String get() = fingerprint.take(8).uppercase().chunked(4).joinToString(" ")
 
-        internal enum class TransportRoute { WIFI, VPN }
-
-    companion object {
-        internal fun routesForHost(host: String, hasWifi: Boolean, hasVpn: Boolean, onLocalWifiSubnet: Boolean): List<TransportRoute> {
-            if (!hasWifi && !hasVpn) return emptyList()
-            if (PairLink.isCgnatAddress(host)) return if (hasVpn) listOf(TransportRoute.VPN) else emptyList()
-            val routes = ArrayList<TransportRoute>(2)
-            if (onLocalWifiSubnet) {
-                if (hasWifi) routes.add(TransportRoute.WIFI)
-                if (hasVpn) routes.add(TransportRoute.VPN)
-            } else {
-                if (hasVpn) routes.add(TransportRoute.VPN)
-                if (hasWifi) routes.add(TransportRoute.WIFI)
-            }
-            return routes
-        }
+        companion object {
             private val FINGERPRINT = Regex("^[0-9a-f]{64}$")
             private val CODE = Regex("^[A-Za-z0-9_-]{16,64}$")
 
@@ -1081,22 +1051,7 @@ internal class SearchBackOff {
         if (!found) misses++
     }
 
-    internal enum class TransportRoute { WIFI, VPN }
-
     companion object {
-        internal fun routesForHost(host: String, hasWifi: Boolean, hasVpn: Boolean, onLocalWifiSubnet: Boolean): List<TransportRoute> {
-            if (!hasWifi && !hasVpn) return emptyList()
-            if (PairLink.isCgnatAddress(host)) return if (hasVpn) listOf(TransportRoute.VPN) else emptyList()
-            val routes = ArrayList<TransportRoute>(2)
-            if (onLocalWifiSubnet) {
-                if (hasWifi) routes.add(TransportRoute.WIFI)
-                if (hasVpn) routes.add(TransportRoute.VPN)
-            } else {
-                if (hasVpn) routes.add(TransportRoute.VPN)
-                if (hasWifi) routes.add(TransportRoute.WIFI)
-            }
-            return routes
-        }
         const val FIRST_WAIT_MS = 45_000L
         const val LONGEST_WAIT_MS = 600_000L
 

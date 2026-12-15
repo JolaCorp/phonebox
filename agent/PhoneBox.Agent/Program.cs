@@ -95,6 +95,8 @@ builder.Services.AddSingleton(_ => new ShortcutIconUploads(Path.Combine(configDi
 builder.Services.AddSingleton(_ => new SoundUploads(Path.Combine(configDir, "sounds")));
 builder.Services.AddSingleton(_ => new WallpaperStore(configDir));
 builder.Services.AddSingleton(_ => new FontStore(configDir));
+// installed plugins (#40, stage 1): <config dir>/plugins, approvals in config.json; a bad folder never stops the agent
+builder.Services.AddSingleton(sp => new PluginStore(configDir, sp.GetRequiredService<ConfigStore>(), sp.GetRequiredService<ILogger<PluginStore>>()));
 builder.Services.AddSingleton(_ => new PagePictures(Path.Combine(configDir, "page-pictures")));
 builder.Services.AddSingleton<PairingCodes>();
 builder.Services.AddSingleton<SpotifyControl>();
@@ -322,9 +324,12 @@ app.MapPost("/api/controls/radio-directory/check", async (HttpRequest req, Cance
 
 // The panel in a desktop browser (the layout editor's live preview, /panel/) calls the API as /agent/api/..., the same
 // path the phone uses; on the local port that is simply /api/... Routing runs after this, so it sees the new path.
+// The browser panel (#41) runs the same panel on the Wi-Fi port, so there too while it is on; the gate then checks the
+// rewritten path against the browser's own list (BrowserPanel.AllowedForBrowser).
 app.Use((ctx, next) =>
 {
-    if (ctx.Connection.LocalPort == Port && ctx.Request.Path.StartsWithSegments("/agent/api", out var rest))
+    var browserPort = activeLanPort is { } wifi && ctx.Connection.LocalPort == wifi && configStore.Get().Lan.BrowserPanel;
+    if ((ctx.Connection.LocalPort == Port || browserPort) && ctx.Request.Path.StartsWithSegments("/agent/api", out var rest))
         ctx.Request.Path = "/api" + rest;
     return next(ctx);
 });
@@ -351,11 +356,24 @@ app.Use(async (ctx, next) =>
 });
 app.MapGet("/api/latency", () => Results.Json(timings.Summary()));
 
-// Local settings and authenticated Wi-Fi are the only listeners.
+// Local settings, authenticated Wi-Fi/VPN, and optional browser panel (#41) are the only listeners.
+var browserSessions = new BrowserSessions(Path.Combine(configDir, "browsers.json"), app.Logger);
+var browserCodes = PairingCodes.ForBrowsers();
+Tuple<long, IReadOnlySet<string>, LanConfig>? browserHosts = null;
+IReadOnlySet<string> BrowserOwnHosts()
+{
+    var lan = configStore.Get().Lan;
+    var cached = Volatile.Read(ref browserHosts);
+    var now = Environment.TickCount64;
+    if (cached is not null && cached.Item3 == lan && now - cached.Item1 < 30_000) return cached.Item2;
+    var hosts = BrowserPanel.OwnHosts(lan, Lan.AdvertisedAddresses(lan.ExtraHosts));
+    Volatile.Write(ref browserHosts, Tuple.Create(now, (IReadOnlySet<string>)hosts, lan));
+    return hosts;
+}
 var gate = new RequestGate(Port, SameOrigins, null, activeLanPort, configStore,
     ctx => ctx.Request.Method == "GET" && ctx.Request.Path == "/api/controls/spotify/callback"
         && app.Services.GetRequiredService<SpotifyControl>().HasPendingState(ctx.Request.Query["state"]),
-    app.Logger);
+    app.Logger, browserSessions, BrowserOwnHosts);
 app.UseWebSockets();
 app.UseRouting();
 app.Use(gate.InvokeAsync);
@@ -402,15 +420,53 @@ app.MapGet("/api/pair/status", (PairingCodes codes) => Results.Json(new { claims
 app.MapPost("/api/pair/claim", (HttpRequest req, ConfigStore cfg, PairingCodes codes) =>
     ClaimPairingAsync(req, cfg, codes, lanCert, lanCfg.Port, app.Logger));
 
+// ---------------------------------------------------------------- browser panel (#41, see BrowserPanel.cs)
+// Settings › Wi-Fi & Tailscale › Add a browser: a short one-time code and the addresses to open (local only: not on any
+// phone list). The browser trades the code for its own key in a cookie at POST /api/pair/browser on the Wi-Fi port.
+app.MapPost("/api/browsers/start", (ConfigStore cfg) =>
+{
+    var lan = cfg.Get().Lan;
+    if (!lan.Enabled || lanCert is null || !lan.BrowserPanel)
+        return Results.Json(new { enabled = false, wifi = lan.Enabled && lanCert is not null, panel = lan.BrowserPanel });
+    var (code, expiresAt, attempt) = browserCodes.Start(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+    var urls = BrowserPanel.Urls(BrowserPanel.NormalizeHosts(lan.BrowserHosts).Concat(Lan.AdvertisedAddresses(lan.ExtraHosts)).Distinct(), lanCfg.Port);
+    return Results.Json(new
+    {
+        enabled = true,
+        code = BrowserPanel.DisplayCode(code),
+        expiresAt,
+        attempt,
+        claims = browserCodes.Claims,
+        urls,
+        qr = urls.Count > 0 ? PairingCodes.Svg(urls[0]) : null,
+        check = PairingCodes.Check(Lan.Fingerprint(lanCert)),
+    });
+});
+app.MapPost("/api/browsers/cancel", (long attempt) => { browserCodes.Cancel(attempt); return Results.Ok(); });
+app.MapGet("/api/browsers", () => Results.Json(new { claims = browserCodes.Claims, browsers = browserSessions.List() }));
+app.MapPost("/api/browsers/{id}/revoke", (string id) =>
+{
+    if (!browserSessions.Revoke(id)) return Results.NotFound();
+    app.Logger.LogInformation("browser panel: browser {Id} unpaired", id);
+    return Results.Ok();
+});
+// The browser's claim (Wi-Fi port, no key: the gate let it through for this path only, same origin, 1 KB body).
+app.MapPost(BrowserPanel.ClaimPath, (HttpRequest req, HttpResponse res, ConfigStore cfg) =>
+    BrowserPanel.ClaimAsync(req, res, cfg, browserCodes, browserSessions, activeLanPort, app.Logger));
+// The panel asks this first: 401 (from the gate) shows its pairing screen. On the local port (the live preview) it is
+// simply there.
+app.MapGet(BrowserPanel.SessionPath, () => Results.Json(new { ok = true }));
+
 app.MapGet("/api/lan", (ConfigStore cfg) => Results.Json(new
 {
     configured = cfg.Get().Lan.Enabled,
     active = lanCert is not null,
     port = lanCfg.Port,
-    // with a port that could not be opened, only a new port (or turning Wi-Fi on again later) needs a restart
+    // with a port that could not be opened, only a new port (or turning Wi-Fi on again later) needs a restart;
+    // when a new Wi-Fi or VPN interface becomes active after startup, a restart binds it
     restartNeeded = lanPortProblem == "no-wifi" ? cfg.Get().Lan.Enabled : lanPortProblem is not null
         ? cfg.Get().Lan.Enabled && cfg.Get().Lan.Port != lanCfg.Port
-        : cfg.Get().Lan.Enabled != (lanCert is not null) || (lanCert is not null && cfg.Get().Lan.Port != lanCfg.Port),
+        : cfg.Get().Lan.Enabled != (lanCert is not null) || (lanCert is not null && (cfg.Get().Lan.Port != lanCfg.Port || Lan.HasUnboundAddresses(bindHosts, Lan.Addresses()))),
     portProblem = lanPortProblem,
     hosts = Lan.AdvertisedAddresses(cfg.Get().Lan.ExtraHosts),
     fingerprint = lanCert is null ? null : Lan.Fingerprint(lanCert),
@@ -445,7 +501,8 @@ app.MapGet("/", () =>
     using var r = new StreamReader(s);
     return Results.Content(r.ReadToEnd(), "text/html; charset=utf-8");
 });
-// The phone's panel (embedded at build time) for the live preview in the layout editor; local port only.
+// The phone's panel (embedded at build time) for the live preview in the layout editor, and for the browser panel on the
+// Wi-Fi port while it is on (#41; the gate serves these files there without a session, see BrowserPanel).
 app.MapGet("/panel/{*file}", (string? file, HttpRequest req) =>
 {
     if (string.IsNullOrEmpty(file) && !req.Path.Value!.EndsWith('/')) return Results.Redirect("/panel/" + req.QueryString);
@@ -648,6 +705,8 @@ app.MapGet("/api/info", (AdbReverse adb, ConfigStore cfg, SystemMonitor monitor)
     connected = ApprovalStore.LinkVia(false) is not null,
     via = ApprovalStore.LinkVia(false),
     devices = adb.AllDevices,
+    // Wireless-only mode keeps USB devices disabled.
+    deviceEntries = Array.Empty<object>(),
     unauthorized = adb.Unauthorized,
     appMissing = adb.MissingApp,
     connectedDevices = PhoneRegistry.Connected(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
@@ -702,7 +761,15 @@ app.MapPost("/api/phone-mic/setup", async (ConfigStore cfg, CancellationToken ct
 
 
 // Widget types and page templates for the settings page's layout editor.
-app.MapGet("/api/catalog", () => Results.Text($"{{\"cols\":{Catalog.Cols},\"rows\":{Catalog.Rows},\"maxRows\":{Catalog.MaxRows},\"widgets\":{Catalog.WidgetsJson},\"templates\":{Catalog.TemplatesJson}}}",
+// Plugins (#40, stage 1; docs/PLUGINS-DESIGN.md): managed from the settings page only. None of these is in
+// Lan.AllowedOverLan or the USB link's list, and the filter answers 404 on any other port as well. The bundle route is
+// local-only too until the panel uses it.
+PluginApi.Map(app, Port);
+// read the plugin folders at start, so a plugin changed while the agent was stopped is switched off now
+_ = app.Services.GetRequiredService<PluginStore>();
+
+// the built-in widgets, then those of the plugins that are switched on (#40)
+app.MapGet("/api/catalog", (PluginStore plugins, ConfigStore config) => Results.Text(PluginCatalog.Json(plugins, config.Get()),
     "application/json; charset=utf-8"));
 
 // ---------------------------------------------------------------- webhook API: push data and events into the panel
@@ -796,6 +863,8 @@ object State(IServiceProvider sp, long? ev, bool includeAndroid = true, string? 
         toggles = Shortcuts.States(sp.GetRequiredService<ConfigStore>().Get(), push, sp.GetRequiredService<AudioControl>()),
         cycles = Shortcuts.CycleStates(sp.GetRequiredService<ConfigStore>().Get()),
         phoneMic = sp.GetRequiredService<PhoneMic>().PhoneState(),
+        // Windows "follow the computer lock": while the session is locked, a panel with Standby on lets go of its screen hold
+        sessionLocked = WindowsSessionState.Locked,
     };
 }
 
@@ -1290,7 +1359,9 @@ app.MapGet("/api/stream", async (HttpContext ctx, PushStore push, SessionMonitor
         ctx.Connection.LocalPort, ctx.Request.IsHttps, ctx.Request.Method, ctx.Request.Path,
         ctx.Request.Headers.Origin.ToString(), ctx.Request.Headers.Authorization.ToString(),
         ctx.Request.Headers["X-PhoneBox-Device"].ToString());
-    bool StillAuthorized() => streamPort == Port || gate.PhoneAllowed(streamPort, streamHttps, streamMethod, streamPath, streamOrigin, streamAuth, streamDeviceId);
+    var streamBrowser = BrowserPanel.Request.From(ctx.Request);
+    bool StillAuthorized() => streamPort == Port || gate.PhoneAllowed(streamPort, streamHttps, streamMethod, streamPath, streamOrigin, streamAuth, streamDeviceId)
+        || gate.BrowserAllowed(streamPort, streamHttps, streamBrowser);
     var isPhone = ctx.Request.Headers.ContainsKey("X-PhoneBox-App");
     var device = ctx.Request.Headers["X-PhoneBox-Device"].ToString();
     var version = RequestGate.AppVersion(ctx.Request.Headers);

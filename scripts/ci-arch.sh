@@ -8,6 +8,22 @@ download() {
   printf '%s  %s\n' "$3" "$2" | "$4" -c -
 }
 
+download_any() {
+  local out="$1" digest="$2" hasher="$3"
+  shift 3
+  local url
+  for url in "$@"; do
+    echo "Downloading $out from $url"
+    if curl -fsSL --retry 2 --retry-all-errors --connect-timeout 15 --max-time 180 "$url" -o "$out" \
+      && printf '%s  %s\n' "$digest" "$out" | "$hasher" -c -; then
+      return 0
+    fi
+    rm -f "$out"
+  done
+  echo "Failed to download verified $out from any mirror" >&2
+  return 1
+}
+
 case "$1" in
   agent)
     download https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.405/dotnet-sdk-10.0.405-linux-x64.tar.gz sdk.tar.gz \
@@ -45,10 +61,12 @@ case "$1" in
     bash "$manager" --sdk_root="$ANDROID_HOME" 'platforms;android-35' 'build-tools;34.0.0' 'build-tools;35.0.0'
     bt="$ANDROID_HOME/build-tools/35.0.0"
     if [[ $1 == android ]]; then
-      # This runner has intermittent failures reaching the Gradle GitHub release redirect.
+      # Try official Gradle distribution first, falling back to Huawei Cloud mirror if needed.
       wrapper=android/gradle/wrapper/gradle-wrapper.properties
       digest=$(sed -n 's/^distributionSha256Sum=//p' "$wrapper")
-      download https://repo.huaweicloud.com/gradle/gradle-8.11.1-bin.zip gradle-8.11.1-bin.zip "$digest" sha256sum
+      download_any gradle-8.11.1-bin.zip "$digest" sha256sum \
+        https://services.gradle.org/distributions/gradle-8.11.1-bin.zip \
+        https://repo.huaweicloud.com/gradle/gradle-8.11.1-bin.zip
       sed -i "s|^distributionUrl=.*|distributionUrl=file://$HOME/gradle-8.11.1-bin.zip|" "$wrapper"
       (cd android && bash gradlew --no-daemon --max-workers=3 testDebugUnitTest assembleRelease)
       cp android/app/build/outputs/apk/release/app-release-unsigned.apk panel-unsigned.apk

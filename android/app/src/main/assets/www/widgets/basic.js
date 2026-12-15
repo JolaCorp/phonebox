@@ -1,7 +1,7 @@
 import { $, API, D, LEVEL_COLOR, alarmWake, isWorkBuddyApproval, approvals, lightOf, phoneMediaArt, phoneMediaControl, phoneAudio, phoneMute, phoneVolume, resolveMedia, setMediaChoice, LOCALE, mediaHtml, METRICS, PANEL_HEADERS, PREVIEW, Q_STYLE, S_ORDER, agentClock, ago, api, bridge, averageColor, buildLayout, buzz, cfg, chime, cfgVersion, chart, whiteChartDash, color, cssVar, currentProcessesSort, emit, fillIcon, fmtClock, clockPeriod, fmtDur, fmtHM, fmtMem, fmtReset, fmtTime, fmtValue, gotoProcesses, gpuMem, gpusOf, h, en, haptic, hasProcessesPage, hist, hour12, icon, keyButton, setKeyFace, labelled, levelOf, mediaPosMs, metricText, online, openSheet, paceInfo, pad, prRow, pushView, quotaProviders, quotaWanted, r1, swapGb, registerProcessesSorter, renderStatus, ringSvg, setArtColor, configMark, configReadSince, localWriteStored, setMediaState, setVolDragging, shortDur, shortGpu, store, t, tick, toast, volDragging, wxBlock, wxDeg, wxIcon, emo, rich, tp, tpv, quotaText, providersFor, pages, curPage, gotoPageRef, tapPlayPause, endPlayHold, seekMedia, swapOn, swapPhone, media, refreshQuotas } from '../main.js';
 import { W } from '../registry.js';
 import { weekStartDay } from './time.js';
-import { invalidateDeckState } from './controls.js';
+import { invalidateDeckState, deckState, listenToggleButton } from './controls.js';
 import { parseWidgets } from './stack.js';
 import { every } from './helpers.js';
 
@@ -224,6 +224,7 @@ W.media = {
     box.innerHTML = mediaHtml();
     box.classList.toggle('media-centered', o.align === 'center');
     box.classList.toggle('media-artwork-fit', o.artworkFit === 'fit');
+    box.classList.toggle('media-no-volume', o.showVolume === false); // the volume row and its mute button stay out
     const q = (s) => box.querySelector(s);
     const perApp = o.volume === true; // the app's own volume only when this widget opts in (off by default: master volume)
     const source = ['auto', 'auto-phone', 'phone', 'pc'].includes(o.source) ? o.source : 'auto';
@@ -302,6 +303,16 @@ W.media = {
       switching = false;
     };
     counter.addEventListener('click', (e) => { e.stopPropagation(); selectPlayer(1); });
+    // optional 🎧 at the end of the controls row: the same shared Listen player as the pc-listen widget (#1661),
+    // started by this widget (the agent authorizes a media widget only with its "listen" option on) and kept
+    // across pages only with its own keepPlaying option. Outside .vol so a narrow card (which hides the volume
+    // row) still shows it
+    let listenParts = null;
+    if (o.listen === true && widgetKey) {
+      listenParts = listenToggleButton(widgetKey, o, box, true);
+      listenParts.toggle.classList.add('m-listen');
+      q('.m-controls').appendChild(listenParts.toggle);
+    }
     let swipe = null;
     top.addEventListener('pointerdown', (e) => { if (!switching) swipe = { x: e.clientX, y: e.clientY, id: e.pointerId, dragging: false }; });
     top.addEventListener('pointermove', (e) => {
@@ -480,6 +491,7 @@ W.media = {
           return;
         }
         if (kind === 'state') stateGen++;
+        if (listenParts) deckState().then((data) => listenParts.render(data)).catch(() => {});
         const usePhoneAudio = !!m?.phone || source === 'phone';
         const a = usePhoneAudio ? phoneAudio() : (perApp ? (D.state?.mediaAudio || D.state?.audio) : D.state?.audio); // the row follows the song shown: the app's own volume only when opted in
         vol.disabled = (!a || a.canControl === false);
@@ -554,7 +566,7 @@ W.media = {
           else { img.classList.remove('on'); setArtColor(null); }
         }
       },
-      destroy() { dropBar(); dropVol(); endScrub(false); cancelVolumeDrag(); },
+      destroy() { dropBar(); dropVol(); endScrub(false); cancelVolumeDrag(); listenParts?.destroy(); },
     };
   },
 };
@@ -1142,17 +1154,20 @@ W.sessions = {
         const rows = [
           [tp('Hook'), wb == null ? null : wb.installed === true ? tp('installed') : wb.installed === false ? tp('not installed') : null],
           [tp('Agent setting'), wb == null ? null : wb.approvals === true ? tp('on') : wb.approvals === false ? tp('off') : null],
-          // the agent's recent flag is only as fresh as the last frame: when the feed stops, the age
-          // keeps counting and passes the same 90 s window, so an old "recent" turns stale too.
-          // The flag rides the status files only (a transcript row has no process and no
-          // flag — its write time ages by itself and is the row's own clock), so a
-          // chat found only through its transcript never reads stale here either.
+          // A quiet heartbeat is a long silence, not a finished session — the row's own status
+          // (drawn above) still says "working". Calling it "stale" reads as if the chat had ended,
+          // so show how long ago the last beat was instead, in the panel's own words. Both spellings
+          // use keys every locale already carries: seconds under a minute, minutes/hours/days past
+          // it through the shared shortDur() formatter, so a silent session says "1h 26m ago" rather
+          // than a verdict it cannot back up.
           [tp('Last heartbeat'), beatAge == null ? null
-            : (s.pid != null && s.recent === false) || beatAge > 90 ? tp('stale') : tpv('{n}s ago', { n: beatAge })],
+            : beatAge < 60 ? tpv('{n}s ago', { n: beatAge })
+            : t('time.ago', { dur: shortDur(beatAge * 1000) })],
         ];
         box.replaceChildren(h('div', 'conv-h', tp('WorkBuddy check')), ...rows.map(([label, text]) => {
           const strong = h('strong', null, text ?? tp('unknown'));
-          if (text == null || text === tp('stale')) strong.classList.add('wb-unknown');
+          // only an unreadable value is grey now: a long silence is reported as an age, not a verdict
+          if (text == null) strong.classList.add('wb-unknown');
           return h('div', 'wb-check-row', h('span', null, label), strong);
         }));
       };
@@ -2232,18 +2247,25 @@ W.pagebuttons = {
     if (o.title) box.append(h('div', 'w-title', o.title));
     box.append(list);
     let shown = '';
+    // Own button texts: lines of "page=title", where the page is its name, its number or its id (#1710).
+    const names = new Map();
+    for (const line of Array.isArray(o.labels) ? o.labels : []) {
+      const at = String(line).indexOf('=');
+      if (at > 0 && String(line).slice(at + 1).trim()) names.set(String(line).slice(0, at).trim().toLowerCase(), String(line).slice(at + 1).trim());
+    }
+    const nameOf = (p, i) => names.get(String(p.title || '').trim().toLowerCase()) || names.get(String(i + 1)) || names.get(String(p.id || '').toLowerCase()) || p.title || `${i + 1}`;
     const render = () => {
       const ids = Array.isArray(o.ids) ? o.ids : [];
       let items = pages.map((p, i) => ({ p, i })).filter(({ p }) => !ids.length || ids.includes(p.id));
       if (!items.length) items = pages.map((p, i) => ({ p, i })); // the ticked pages are gone: show them all
-      const key = items.map(({ p, i }) => `${i}:${p.id}:${p.icon || ''}:${p.title}`).join('|');
+      const key = items.map(({ p, i }) => `${i}:${p.id}:${p.icon || ''}:${p.title}:${nameOf(p, i)}`).join('|');
       if (key !== shown) {
         shown = key;
         list.replaceChildren(...items.map(({ p, i }) => {
-          const b = h('button', 'pgb-b', p.icon ? h('span', 'pgb-i', rich(p.icon)) : null, h('span', 'pgb-t', p.title || `${i + 1}`));
+          const b = h('button', 'pgb-b', p.icon ? h('span', 'pgb-i', rich(p.icon)) : null, h('span', 'pgb-t', nameOf(p, i)));
           b.type = 'button';
           b.dataset.i = i;
-          b.setAttribute('aria-label', `${i + 1} · ${p.title || ''}`);
+          b.setAttribute('aria-label', `${i + 1} · ${nameOf(p, i)}`);
           b.onclick = (e) => { e.stopPropagation(); haptic(); gotoPageRef(i + 1); };
           return b;
         }));

@@ -1204,6 +1204,15 @@ public class LanTests
     }
 
     [Fact]
+    public void HasUnboundAddressesDetectsNewlyActivatedVpnOrWifiHost()
+    {
+        var bound = new[] { "192.168.0.167", "100.115.54.52" };
+        Assert.False(Lan.HasUnboundAddresses(bound, ["192.168.0.167", "100.115.54.52"]));
+        Assert.False(Lan.HasUnboundAddresses(bound, ["192.168.0.167"]));
+        Assert.True(Lan.HasUnboundAddresses(bound, ["192.168.0.167", "100.115.54.52", "172.29.82.23"]));
+    }
+
+    [Fact]
     public void StreamHeartbeatOnlyRefreshesItsOwnPhone()
     {
         PhoneRegistry.Touch("panelA", "Phone", "Wi-Fi", appVersion: "1.0");

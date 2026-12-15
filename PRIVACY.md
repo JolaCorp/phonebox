@@ -106,6 +106,14 @@ Last updated: 2026-11-26 (PhoneBox 0.9.30).
 - **Phones on USB**: for **Disconnect** in Settings › System › Phones, the agent keeps in `usb-phones.json`, next to
   `config.json` and readable only by you, each phone's adb serial with the PhoneBox device ids its app has sent over
   USB, and in `blocked-usb.json` the serials of disconnected phones until **Allow**. Neither file leaves this computer.
+- **Phone names in Settings** (Settings › Phone connection): while the settings page is open (or another program on this
+  computer asks the agent's local `/api/info`, as the installers' health check does), the agent asks each phone adb
+  lists, over adb and about once per connection and every 30 minutes, for its serial number, model and the name set on it
+  (`getprop ro.serialno`, `getprop ro.product.model` and `settings get global device_name`), to show the name beside the
+  serial and to see that two adb entries are one phone. Ignored devices are asked too. The answers stay in the agent's
+  memory for as long as adb lists the phone, are not written to disk or the log, and go only to this computer's local
+  port (never to a phone or over Wi-Fi). The Settings › Phones card shows each phone's app version, taken from the version
+  the app sends in its own requests.
 - **Game library**: the Game library widget reads Steam's own files on this computer (the installed games' manifests,
   `localconfig.vdf` for when each was last played, covers from Steam's library cache, and the game running now). On
   Windows it also reads what the Epic Games Launcher (its manifests), the EA app, GOG Galaxy, Ubisoft Connect and the
@@ -153,6 +161,16 @@ Last updated: 2026-11-26 (PhoneBox 0.9.30).
   load comes from the GPU usage counters in other processes' `/proc/<pid>/fdinfo` (the counters only, nothing those
   programs draw or compute); processes of other users are read only when Linux allows the agent to read them (normally
   as root or with `CAP_SYS_PTRACE`).
+- **Browser panel** (Settings › General › Wi-Fi & Tailscale › Browser panel, off by default): a browser on another
+  device that you pair with a one-time code shows the same panel data as the phone, over the same Wi-Fi / Tailscale
+  port (HTTPS with the agent's own certificate, or Tailscale's when you use `tailscale serve`). The browser keeps a key
+  of its own in a cookie (`__Host-phonebox-browser`: HttpOnly, Secure, SameSite=Strict, kept up to 400 days), never in
+  the address or the page's storage. The agent keeps only that key's SHA-256, with the name you typed, when it was
+  paired and when it was last seen, in `browsers.json` next to `config.json` (readable only by your user on macOS and
+  Linux). A paired browser reaches the panel's data and buttons (stats, sessions, media, shortcuts, approvals, widgets'
+  data and pictures), but not the terminal, trackpad, dictation, Home Assistant voice, the computer's sound, the
+  clipboard, the phone bridge, the webhook API, pairing or the phone app's update. **Revoke** next to a browser in that
+  card ends its access at once; turning the switch off ends every browser's.
 - **ADB over Wi-Fi** (Settings › Phone connection › Wi-Fi ADB, Android 11 or later): the agent runs `adb pair` or
   `adb connect` with the IP address and port you enter (an address on your network or Tailscale; host names and internet
   addresses are refused), and adb then talks to the phone's Wireless debugging port. The six-digit pairing code goes to
@@ -356,7 +374,10 @@ Last updated: 2026-11-26 (PhoneBox 0.9.30).
   reads the phone's clipboard only when you ask it to (Send to Mac in the text-selection menu, the Share sheet, a
   Quick Settings tile or a button on the service's notification); it never sends a clip Android marks as sensitive.
   Text that another app hands to Send to Mac (the selection menu, the Share sheet) is shown first and sent only when
-  you tap **Send to Mac**. To pick up again after a dropped connection, the phone keeps the number of the last
+  you tap **Send to Mac**. **Paste a pairing link** (in the app's Wi-Fi connection screen, for pairing without a
+  camera) reads the clipboard once, when you tap it, and only checks whether it holds a PhoneBox pairing link: any
+  other text is dropped at once, and a link is shown for your confirmation and then used only to pair, never logged
+  or stored. To pick up again after a dropped connection, the phone keeps the number of the last
   clipboard event in memory (not the text) and sends it when it reconnects. **On Android 9 and older, every app on the
   phone can read the clipboard at any time**, not only the app in front: there, text you copy on the Mac is readable
   by all apps installed on the phone. Android 10 and later let only the app in front (and the keyboard) read it.
@@ -444,7 +465,11 @@ Last updated: 2026-11-26 (PhoneBox 0.9.30).
 - **Listening to the computer's sound on the phone** (Listen to PC audio; Windows, and Linux on PipeWire): off until
   **Allow PC audio listening** is turned on in the desktop settings (on Linux its own switch, `controls.linuxListening`,
   so a choice made before Linux could listen is not taken as consent), and then only while you start it on the phone
-  from a Listen to PC audio widget on a page it shows: the agent checks the widget, not only the phone's token. The
+  from a Listen to PC audio widget on a page it shows, or from a media widget with its Listen option on: the agent
+  checks the widget, not only the phone's token.
+  By default listening also stops as soon as that widget leaves the screen; a widget with **Keep playing on other
+  pages** on (off by default) keeps playing while another page is shown, still stopping when the panel is hidden,
+  and the panel shows a 🎧 sign the whole time (tap it, or any Listen button, to stop). The
   agent streams what one output plays: on Windows the output picked under **Settings › Control Deck › Output to listen
   to** (the default output unless one is picked), through loopback; on Linux the default output's monitor through
   `parec`, never moved or first linked to a microphone. It goes to that phone only, over your USB or Wi-Fi connection,
@@ -538,6 +563,15 @@ WorkBuddy phone approvals, the hook sends pending
 prompt details (session ID, workspace, working directory, tool, action details and any description) to the local
 agent. The paired phone receives the prompt and replies over USB or pinned TLS over Wi-Fi. Turn off **Ask on
 the phone** in WorkBuddy's settings section, disable the widget's approval option or remove the hook to stop it.
+
+WorkBuddy's own SQLite store at `~/.workbuddy/workbuddy.db` is not read yet. This PR adds only the read-only
+infrastructure for it: when a reader is wired up, the agent will open the store (and its `workbuddy.db-wal`
+write-ahead log, where committed writes may live) with `query_only` set — never writing, migrating or
+checkpointing it — and use only the `sessions` table's own fields: status, timestamps, identifiers, and the
+chat's title only while chat-title sharing is on. No prompt text or chat content would be read from the
+database, and nothing from it is written to disk by PhoneBox. No such reader is active in this PR: the WorkBuddy
+session-history and live-status readers still use only the session JSON and transcript JSONL described above,
+so no WorkBuddy data is read from this database yet.
 
 WorkBuddy's **Always allow** is off by default (Settings › General › WorkBuddy › *Offer Always allow on the phone for
 requests that only read files on this computer*). With it on, the card of a request that only reads files here

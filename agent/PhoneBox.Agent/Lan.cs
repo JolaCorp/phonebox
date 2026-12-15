@@ -271,6 +271,14 @@ public static class Lan
         return MergeAddresses(wifi, vpn, extraHosts);
     }
 
+    internal static bool HasUnboundAddresses(IEnumerable<string> boundHosts, IEnumerable<string> currentHosts)
+    {
+        var bound = boundHosts as IReadOnlySet<string> ?? new HashSet<string>(boundHosts, StringComparer.OrdinalIgnoreCase);
+        foreach (var host in currentHosts)
+            if (!bound.Contains(host)) return true;
+        return false;
+    }
+
     /// <summary>
     /// Virtual adapters (Hyper-V, WSL, VMware, Bluetooth PAN) are skipped unless one owns an IPv4 default
     /// gateway: a Hyper-V external switch takes over the physical NIC's address and route, so dropping it
