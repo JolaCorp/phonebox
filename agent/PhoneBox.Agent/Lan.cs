@@ -145,24 +145,101 @@ public static class Lan
     }
 
     // Darwin can report Wi-Fi as Ethernet. Match the actual hardware port instead of guessing en0.
-    private static readonly Lazy<HashSet<string>> MacWifi = new(() =>
+    // Cached with a short retry window when empty/failed so early-boot or transient networksetup failures
+    // never leave Wi-Fi adapters permanently unrecognized for the lifetime of the process.
+    private static readonly IReadOnlySet<string> EmptyStringSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    private static readonly MacWifiCache MacWifi = new(QueryMacWifiDevices);
+
+    internal static void InvalidateMacWifiCache() => MacWifi.Invalidate();
+
+    internal static bool TryParseMacWifiDevices(string output, out HashSet<string> devices)
     {
-        var names = new HashSet<string>();
-        if (!OperatingSystem.IsMacOS()) return names;
-        try
+        devices = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var sawHardwarePort = false;
+        var wifi = false;
+        foreach (var raw in output.Split('\n'))
         {
-            var result = ToolProcess.RunAsync(new("/usr/sbin/networksetup", "-listallhardwareports"),
-                TimeSpan.FromSeconds(3), CancellationToken.None).GetAwaiter().GetResult();
-            var wifi = false;
-            foreach (var line in result.Output.Split('\n'))
+            var line = raw.Trim();
+            if (line.Length == 0) { wifi = false; continue; }
+            if (line.StartsWith("Hardware Port:", StringComparison.Ordinal))
             {
-                if (line.StartsWith("Hardware Port: ")) wifi = line.TrimEnd() == "Hardware Port: Wi-Fi";
-                if (wifi && line.StartsWith("Device: ")) names.Add(line[8..].Trim());
+                sawHardwarePort = true;
+                wifi = line.Equals("Hardware Port: Wi-Fi", StringComparison.Ordinal);
+            }
+            else if (wifi && line.StartsWith("Device:", StringComparison.Ordinal))
+            {
+                var dev = line["Device:".Length..].Trim();
+                if (dev.Length > 0) devices.Add(dev);
             }
         }
-        catch (Exception) { /* Unknown adapters stay excluded. */ }
-        return names;
-    });
+        return sawHardwarePort;
+    }
+
+    private static (bool Ok, HashSet<string> Devices) QueryMacWifiDevices()
+    {
+        if (!OperatingSystem.IsMacOS())
+            return (true, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        var result = ToolProcess.RunAsync(new("/usr/sbin/networksetup", "-listallhardwareports"),
+            TimeSpan.FromSeconds(3), CancellationToken.None).GetAwaiter().GetResult();
+        if (result.ExitCode != 0 || !TryParseMacWifiDevices(result.Output, out var devices))
+            return (false, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        return (true, devices);
+    }
+
+    private static IReadOnlySet<string> GetMacWifiDevices() =>
+        OperatingSystem.IsMacOS() ? MacWifi.Get() : EmptyStringSet;
+
+    internal sealed class MacWifiCache(
+        Func<(bool Ok, HashSet<string> Devices)> query,
+        Func<long>? clockMs = null,
+        long nonEmptyTtlMs = 60_000,
+        long emptyRetryMs = 5_000)
+    {
+        private readonly Lock _lock = new();
+        private readonly Func<long> _clockMs = clockMs ?? (() => Environment.TickCount64);
+        private HashSet<string> _devices = new(StringComparer.OrdinalIgnoreCase);
+        private long _expiresAtMs = long.MinValue;
+        private bool _hasValue;
+
+        public IReadOnlySet<string> Get()
+        {
+            var now = _clockMs();
+            lock (_lock)
+            {
+                if (_hasValue && now < _expiresAtMs)
+                    return _devices;
+                var (ok, fresh) = QuerySafe();
+                var finishedAt = _clockMs();
+                if (ok)
+                {
+                    _devices = fresh;
+                    _hasValue = true;
+                    _expiresAtMs = finishedAt + (_devices.Count > 0 ? nonEmptyTtlMs : emptyRetryMs);
+                }
+                else
+                {
+                    // Preserve any previously discovered Wi-Fi interfaces across transient failures and retry soon.
+                    _hasValue = true;
+                    _expiresAtMs = finishedAt + emptyRetryMs;
+                }
+                return _devices;
+            }
+        }
+
+        public void Invalidate()
+        {
+            lock (_lock)
+            {
+                _expiresAtMs = long.MinValue;
+            }
+        }
+
+        private (bool Ok, HashSet<string> Devices) QuerySafe()
+        {
+            try { return query(); }
+            catch (Exception) { return (false, new HashSet<string>(StringComparer.OrdinalIgnoreCase)); }
+        }
+    }
 
     /// <summary>Snapshot of an up, non-loopback network adapter used to select Wi-Fi and VPN panel hosts.</summary>
     internal readonly record struct AdapterAddressInfo(string Name, string Description, NetworkInterfaceType Type,
@@ -245,10 +322,11 @@ public static class Lan
     private static List<AdapterAddressInfo> SnapshotInterfaces()
     {
         var interfaces = new List<AdapterAddressInfo>();
+        var macWifi = GetMacWifiDevices();
         foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
         {
             if (ni.OperationalStatus != OperationalStatus.Up || ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
-            var type = MacWifi.Value.Contains(ni.Name) ? NetworkInterfaceType.Wireless80211 : ni.NetworkInterfaceType;
+            var type = macWifi.Contains(ni.Name) ? NetworkInterfaceType.Wireless80211 : ni.NetworkInterfaceType;
             var props = ni.GetIPProperties();
             var hasGateway = props.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork);
             interfaces.Add(new AdapterAddressInfo(ni.Name, ni.Description, type, hasGateway,

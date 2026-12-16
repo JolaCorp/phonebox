@@ -34,7 +34,16 @@ public struct Failover: Equatable {
     /// The app came back to the foreground. A failure before it was suspended and one after it resumes are not one
     /// outage: the window starts again from the next failure.
     public mutating func resumed() {
+        resetForReconnect()
+    }
+
+    /// Connectivity changed or the user triggered a reconnect: drop outage tracking and probe/preferred back-off timers
+    /// so recovery and failover probes start immediately without waiting on stale delays.
+    public mutating func resetForReconnect() {
         failingSince = nil
+        emptyProbes = 0
+        nextProbe = .distantPast
+        nextPreferredCheck = .distantPast
     }
 
     /// A request to the computer on screen got no answer at `now`. True when the others should be asked now.

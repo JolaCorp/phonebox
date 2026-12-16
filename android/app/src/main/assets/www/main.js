@@ -90,7 +90,7 @@ export const $ = (id) => document.getElementById(id);
 // the panel's own frames receive (MainActivity.bridgeKey). This wrapper adds it.
 const BRIDGE = ['battery', 'buzz', 'buzzAtStrength', 'haptic', 'is24Hour', 'pcs', 'connectionSettings', 'selectPc', 'forgetPc', 'setPcLook', 'setBrightness', 'setHomeScreen', 'setOrientation',
   'setPinned', 'setVolumeKeys', 'graphics', 'setGraphics', 'setStandby', 'setHostLocked', 'setLanguage', 'transport', 'sensors', 'version', 'canListen', 'listen', 'stopListening', 'cancelListening', 'trackpad', 'canWake', 'wakePc', 'openBridge', 'openPhoneMedia', 'phoneMedia', 'phoneMediaArt', 'phoneMediaControl', 'phoneMediaPlayers', 'phoneMediaPlayerIcon', 'selectPhoneMediaPlayer', 'openPhoneMediaPlayer', 'phoneQueue', 'phoneQueuePlay', 'phoneAudio', 'phoneVolume', 'phoneMute', 'openGitHubPullRequest', 'nextAlarm', 'openAlarms', 'setTorch',
-  'phoneApps', 'launchApp', 'updateApp', 'postHaVoice', 'cancelHaVoice', 'speakHaVoice', 'stopHaVoice', 'systemTheme', 'pluginRecovery'];
+  'phoneApps', 'launchApp', 'updateApp', 'postHaVoice', 'cancelHaVoice', 'speakHaVoice', 'stopHaVoice', 'systemTheme', 'pluginRecovery', 'reconnect'];
 export const bridge = typeof Android === 'undefined' ? null : Object.fromEntries(BRIDGE.filter((m) => typeof Android[m] === 'function')
   .map((m) => [m, (...args) => Android[m](window.__phoneboxKey || '', ...args)]));
 // Live preview inside the agent's layout editor: the layout comes from the editor (unsaved), not from the agent.
@@ -217,17 +217,24 @@ export async function safeFetch(url, opts = {}) {
   }
 }
 
-export async function api(path, method = 'GET', timeout = 2500) {
+export async function api(path, method = 'GET', timeout = 2500, signal = null) {
+  if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
   const ctl = new AbortController();
   // The deadline rejects the caller itself instead of only aborting the request. Aborting is not enough: a body
   // that started arriving can leave the read pending after the signal fires, and a caller waiting on it never
   // reaches its own finally - that is what left the approval poll switched off for good.
-  let timer;
+  let timer = 0;
+  let onAbort = null;
   const deadline = new Promise((_, fail) => {
-    timer = setTimeout(() => {
+    const cancel = (reason) => {
       ctl.abort();
-      fail(new DOMException('timeout', 'AbortError'));
-    }, timeout);
+      fail(new DOMException(reason, 'AbortError'));
+    };
+    if (signal) {
+      onAbort = () => cancel('aborted');
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    timer = setTimeout(() => cancel('timeout'), timeout);
   });
   try {
     const work = (async () => {
@@ -240,7 +247,10 @@ export async function api(path, method = 'GET', timeout = 2500) {
       return ct.includes('json') ? await r.json() : await r.text();
     })();
     return await Promise.race([work, deadline]);
-  } finally { clearTimeout(timer); }
+  } finally {
+    clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+  }
 }
 
 export const haptic = () => { try { bridge && bridge.haptic(); } catch (_) {} };
@@ -523,6 +533,7 @@ const ICONS = {
   'zap': 'M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z',
   'flag': 'M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z|M4 22L4 15',
   'rotate-ccw': 'M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8|M3 3v5h5',
+  'refresh-cw': 'M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8|M3 3v5h5|M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16|M16 16h5v5',
   'calendar-range': 'M5 4h14a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2z|M16 2v4|M3 10h18|M8 2v4|M17 14h-6|M13 18H7|M7 14h.01|M17 18h.01',
   'compass': 'm16.24 7.76-1.804 5.411a2 2 0 0 1-1.265 1.265L7.76 16.24l1.804-5.411a2 2 0 0 1 1.265-1.265z|M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0',
   'fast-forward': 'M13 19L22 12L13 5L13 19z|M2 19L11 12L2 5L2 19z',
@@ -1094,8 +1105,8 @@ export function olderVersion(a, b) {
 export function renderStatus(el, o = {}) {
   el.pbStatusOptions = o; // for onAppUpdate, which redraws the line at once
   const via = transport();
-  const name = online ? (D.state?.host || 'PC') + (via === 'wifi' ? ' · ' + t('status.wiFi') : via === 'usb' ? ' · ' + t('status.usb') : '') : online === false ? t('panel.pcNotConnected') : t('panel.connecting');
-  const kids = [h('span', 'dot ' + (online ? 'on' : online === false ? 'off' : '')), h('span', null, name)];
+  const name = online ? (D.state?.host || 'PC') + (via === 'wifi' ? ' · ' + t('status.wiFi') : via === 'usb' ? ' · ' + t('status.usb') : '') : online === false ? t(manualReconnecting ? 'panel.reconnecting' : 'panel.pcNotConnected') : t('panel.connecting');
+  const kids = [h('span', 'dot ' + (online ? 'on' : online === false && !manualReconnecting ? 'off' : '')), h('span', null, name)];
   const bat = phoneBattery();
   if (bat) kids.push(h('span', 'sep', '·'), h('span', null, bat));
   for (const p of quotaProviders()) {
@@ -3619,6 +3630,7 @@ export function openOverview() {
   const oc = $('ovConn');
   oc.hidden = PREVIEW || !bridge?.connectionSettings;
   oc.replaceChildren(icon('wifi', 'm'), t('status.wiFi'));
+  renderReconnect(false);
   renderOverviewPcs();
   $('ovGrid').style.setProperty('--n', Math.min(4, Math.ceil(Math.sqrt(mainCount * 1.6))));
   ov.hidden = false;
@@ -4803,6 +4815,7 @@ export function applyDisplay() {
   ringSettle(); // the ring switched on or off, or reduced motion changed under it
   setActive(); // and pages that just became (or stopped being) neighbours catch up
   renderRulesBtn();
+  renderReconnect(false);
   if (PREVIEW || !bridge) return;
   try { bridge.setLanguage?.(I18n?.getPref() || 'auto'); } catch (_) {}
   try { bridge.setVolumeKeys && bridge.setVolumeKeys(d.volumeKeys !== false); } catch (_) {}
@@ -4979,18 +4992,108 @@ $('wake')?.querySelector('button').addEventListener('click', () => {
   wakeRender();
 });
 
-// In the app, the "PC not connected" pill opens the Wi-Fi connection screen, which has Paste a pairing link: a phone that
-// is not paired yet has no other way to reach it without the overview (#988).
-$('offline')?.addEventListener('click', (e) => {
-  if (!bridge?.connectionSettings) return;
-  e.stopPropagation();
+// ---------------------------------------------------------------- Reconnect (manual + automatic recovery)
+const RECONNECT_FEEDBACK_MIN_MS = 350;
+let manualReconnecting = false;
+let manualReconnectTimer = 0;
+
+function renderReconnect(updateStatus = true) {
+  const isOffline = document.body.classList.contains('offline');
+  const label = t(manualReconnecting ? 'panel.reconnecting' : 'panel.reconnect');
+  const box = $('reconnect');
+  if (box) {
+    box.hidden = PREVIEW || !isOffline;
+    const btn = $('reconnectBtn');
+    const text = $('reconnectLabel');
+    if (btn) {
+      btn.disabled = manualReconnecting;
+      btn.classList.toggle('busy', manualReconnecting);
+      btn.setAttribute('aria-busy', manualReconnecting ? 'true' : 'false');
+    }
+    if (text) text.textContent = label;
+  }
+  const ovBtn = $('ovReconnect');
+  if (ovBtn) {
+    ovBtn.hidden = PREVIEW || !isOffline;
+    ovBtn.disabled = manualReconnecting;
+    ovBtn.classList.toggle('busy', manualReconnecting);
+    ovBtn.setAttribute('aria-busy', manualReconnecting ? 'true' : 'false');
+    ovBtn.replaceChildren(icon('refresh-cw', 'm'), label);
+  }
+  if (updateStatus) document.querySelectorAll('.status').forEach((el) => { if (el.pbStatusOptions) renderStatus(el, el.pbStatusOptions); });
+}
+
+export async function manualReconnect() {
+  if (PREVIEW || manualReconnecting) return false;
   haptic();
-  bridge.connectionSettings();
+  clearTimeout(manualReconnectTimer);
+  manualReconnectTimer = 0;
+  manualReconnecting = true;
+  const startedAt = Date.now();
+  renderReconnect();
+  try {
+    if (window.Android && typeof window.Android.reconnect === 'function') {
+      window.Android.reconnect(window.__phoneboxKey || '');
+    }
+  } catch (_) {}
+  let connected = false;
+  try {
+    connected = await triggerReconnect({ manual: true });
+  } catch (_) {
+    connected = online === true;
+  }
+  if (connected || online === true) {
+    clearTimeout(manualReconnectTimer);
+    manualReconnectTimer = 0;
+    manualReconnecting = false;
+    renderReconnect();
+    return true;
+  }
+  const left = Math.max(0, RECONNECT_FEEDBACK_MIN_MS - (Date.now() - startedAt));
+  if (left > 0) {
+    manualReconnectTimer = setTimeout(() => {
+      manualReconnectTimer = 0;
+      if (!manualReconnecting) return;
+      manualReconnecting = false;
+      renderReconnect();
+    }, left);
+  } else {
+    manualReconnecting = false;
+    renderReconnect();
+  }
+  return false;
+}
+
+$('reconnectBtn')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  manualReconnect();
+});
+$('ovReconnect')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  manualReconnect();
+});
+
+// In the app, the "PC not connected" pill opens the Wi-Fi connection screen, which has Paste a pairing link: a phone that
+// is not paired yet has no other way to reach it without the overview (#988). Without that native screen (iOS or browser),
+// tapping the pill triggers a reconnect attempt directly.
+$('offline')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (bridge?.connectionSettings) {
+    haptic();
+    bridge.connectionSettings();
+    return;
+  }
+  manualReconnect();
 });
 
 export function setOnline(on) {
   document.body.classList.toggle('offline', !on);
-  if (on) { wakeAt = 0; clearInterval(wakeTicker); wakeTicker = 0; }
+  if (on) {
+    wakeAt = 0; clearInterval(wakeTicker); wakeTicker = 0;
+    clearTimeout(manualReconnectTimer); manualReconnectTimer = 0;
+    clearTimeout(reconnectDebounceTimer); reconnectDebounceTimer = 0;
+    manualReconnecting = false;
+  }
   wakeRender();
   if (on && online !== true) { loadConfig(); loadQuotas(); loadLlamaSwap(); loadWork(); loadPush(); loadApprovals(); loadCalendar(); }
   const changed = online !== on;
@@ -5000,6 +5103,7 @@ export function setOnline(on) {
   }
   if (on && changed) unreachableSince = 0;
   online = on;
+  renderReconnect(!changed);
   reconcileUnreachableNight();
   if (!on && changed) invalidateMediaFlight();
   if (on && changed) watchMedia(true);
@@ -5100,37 +5204,178 @@ document.addEventListener('visibilitychange', () => {
 });
 // what the paused panel skipped is fetched at once, not at the next interval
 function wokeUp() {
-  if (!online) return;
+  const hadNetworkChange = pendingResumeReconnect;
+  pendingResumeReconnect = false;
+  if (!online) {
+    if (!PREVIEW) triggerReconnect({ manual: false });
+    return;
+  }
   loadConfig(); loadPush(); loadApprovals();
   watchMedia(true);
   if (anyNeeds('quotas')) loadQuotas();
   if (anyNeeds('llamaswap')) loadLlamaSwap();
   if (anyNeeds('calendar')) loadCalendar();
   if (anyNeeds('work') && !streaming()) loadWork();
+  if (hadNetworkChange && !PREVIEW) triggerReconnect({ manual: false, skipConfig: true });
+  else if (!streaming() && !pollInFlight) runPoll();
 }
 
 // Failed polls in a row. While the agent can't be reached, the poll waits 2, 4, 8 and then 10 s between attempts instead
 // of 1 s (#1035): each attempt costs the app a connection, and 10 s is still a quick return once the computer is back.
 let pollFails = 0;
+let pollTimer = 0;
+let pollSeq = 0;
+let pollAbort = null;
+let pollInFlight = null;
+let pendingResumeReconnect = false;
+let reconnectFollowUp = null;
+let reconnectDebounceTimer = 0;
+let lastReconnectStartAt = 0;
+let lastReconnectSuccessAt = 0;
 export const pollWait = (fails) => (fails > 0 ? Math.min(10_000, 1000 * 2 ** fails) : 1000);
 
-export async function poll() {
+function schedulePoll(ms, seq) {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(() => {
+    pollTimer = 0;
+    if (seq !== pollSeq) return;
+    runPoll();
+  }, ms);
+}
+
+async function runPoll({ reconnect = false, manual = false, isRetry = false, skipConfig = false } = {}) {
+  clearTimeout(pollTimer);
+  pollTimer = 0;
+  const seq = ++pollSeq;
   // a pending replay must go through even while the stream is live: the stream only sends events newer than
   // its own connect, so the poll is the only way to get the ones the restarted agent queued before it
-  if (idle()) { setTimeout(poll, 2000); return; }
-  if (!streaming() || evReplay) {
+  if (idle() && !manual) { schedulePoll(2000, seq); return false; }
+  if (reconnect || !streaming() || evReplay) {
     const replay = evReplay, gen = evGen;
+    const startedAt = Date.now();
+    const wasOnline = online === true;
+    if (reconnect) {
+      lastReconnectStartAt = startedAt;
+      reconnectFollowUp = null;
+    }
+    const ctl = new AbortController();
+    pollAbort = ctl;
+    let ok = false;
+    let resolveFlight;
+    const promise = new Promise((r) => { resolveFlight = r; });
+    pollInFlight = { seq, reconnect, manual, startedAt, promise };
     try {
-      const s = await api('/state' + (replay ? '?ev=0' : evSeq != null ? '?ev=' + evSeq : ''));
+      const s = await api('/state' + (replay ? '?ev=0' : evSeq != null ? '?ev=' + evSeq : ''), 'GET', 2500, ctl.signal);
+      if (seq !== pollSeq) { resolveFlight(online === true); return online === true; }
       pollFails = 0;
+      if (reconnect) {
+        lastReconnectSuccessAt = Date.now();
+        reconnectFollowUp = null;
+      }
       // disarm only when this replay's own answer applied: a stale answer or a restart armed meanwhile keeps it
       // on, and so does an answer that ends before the seqs pushed out of the full buffer — the next pass gets them
       if (applyState(s, replay ? gen : null) && replay && gen === evGen) { evReplay = s.evSeq != null && s.evSeq < evDrop; evDrop = 0; if (!evReplay) evDrain(); }
+      if (reconnect && wasOnline && !skipConfig) loadConfig();
+      ok = true;
     }
-    catch (_) { if (!streaming()) { setOnline(false); pollFails++; } }
+    catch (_) {
+      if (seq !== pollSeq) { resolveFlight(online === true); return online === true; }
+      const freshStream = streaming() && (!reconnect || lastStateAt >= startedAt);
+      if (freshStream) {
+        pollFails = 0;
+        if (reconnect) {
+          lastReconnectSuccessAt = Date.now();
+          reconnectFollowUp = null;
+        }
+        ok = true;
+      } else if (reconnect && !isRetry && reconnectFollowUp) {
+        const followAt = reconnectFollowUp.at;
+        reconnectFollowUp = null;
+        const elapsed = Date.now() - startedAt;
+        if (followAt - startedAt >= 200 || elapsed < 1000) {
+          if (pollInFlight?.seq === seq) { pollInFlight = null; pollAbort = null; }
+          const retryOk = await runPoll({ reconnect: true, manual, isRetry: true, skipConfig });
+          resolveFlight(retryOk);
+          return retryOk;
+        }
+        setOnline(false);
+        pollFails++;
+      } else {
+        if (reconnect) reconnectFollowUp = null;
+        if (!streaming() || (reconnect && lastStateAt < startedAt)) { setOnline(false); pollFails++; }
+      }
+    }
+    finally {
+      if (pollInFlight?.seq === seq) { pollInFlight = null; pollAbort = null; }
+      resolveFlight(ok);
+    }
+    if (seq === pollSeq) schedulePoll(pollWait(pollFails), seq);
+    return ok;
   } else pollFails = 0; // the live stream answers
-  setTimeout(poll, pollWait(pollFails));
+  schedulePoll(pollWait(pollFails), seq);
+  return true;
 }
+
+export async function poll() {
+  return runPoll();
+}
+
+function triggerReconnect({ manual = false, skipConfig = false } = {}) {
+  pollFails = 0;
+  if (manual) {
+    clearTimeout(reconnectDebounceTimer);
+    reconnectDebounceTimer = 0;
+  }
+  if (pollInFlight) {
+    if (manual) {
+      if (pollInFlight.manual) return pollInFlight.promise;
+      if (pollInFlight.reconnect && Date.now() - pollInFlight.startedAt < 100) {
+        pollInFlight.manual = true;
+        return pollInFlight.promise;
+      }
+      pollAbort?.abort();
+    } else if (pollInFlight.reconnect) {
+      reconnectFollowUp = { at: Date.now() };
+      return pollInFlight.promise;
+    } else {
+      pollAbort?.abort();
+    }
+  } else if (!manual) {
+    const now = Date.now();
+    if (online === true && now - lastReconnectSuccessAt < 1000) {
+      if (!streaming()) schedulePoll(pollWait(0), pollSeq);
+      return Promise.resolve(true);
+    }
+    if (online === false && now - lastReconnectStartAt < 300) {
+      const wait = Math.max(1, 300 - (now - lastReconnectStartAt));
+      if (!reconnectDebounceTimer) {
+        reconnectDebounceTimer = setTimeout(() => {
+          reconnectDebounceTimer = 0;
+          if (!idle() && !pollInFlight) triggerReconnect({ manual: false });
+        }, wait);
+      }
+      return Promise.resolve(false);
+    }
+  }
+  return runPoll({ reconnect: true, manual, skipConfig });
+}
+
+// Native Android/iOS shells call this when Wi-Fi or VPN connectivity recovers or switches, so the panel drops
+// its offline backoff and probes the agent right away instead of waiting up to 10 s.
+window.onNetworkChanged = function () {
+  if (PREVIEW) return;
+  pollFails = 0;
+  if (idle()) {
+    pendingResumeReconnect = true;
+    return;
+  }
+  pendingResumeReconnect = false;
+  triggerReconnect({ manual: false });
+};
+
+window.addEventListener('online', () => {
+  if (typeof window.onNetworkChanged === 'function') window.onNetworkChanged();
+});
 
 // The status pulses (session dots, OBS LED, on-air sign, dictation mic, radio equalizer) are stepped here, not by CSS animations:
 // an animation that never ends makes the browser draw a frame on every display refresh while it is on screen, and for these

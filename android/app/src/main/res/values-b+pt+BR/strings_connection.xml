@@ -15,4 +15,6 @@
     <string name="conn_not_paired">Este telefone ainda não está pareado com nenhum computador. Conecte-o uma vez ao computador ou leia o código QR de pareamento (configurações do PhoneBox › Wi-Fi &amp; Tailscale).</string>
     <string name="conn_auto">Procurar automaticamente quando o computador não responde</string>
     <string name="conn_auto_hint">Testa cada endereço deste Wi-Fi (só o certificado do computador é verificado; nenhum token é enviado), o que redes de empresas ou escolas podem sinalizar como varredura. Só enquanto o painel está na tela: no máximo a cada 45 segundos, até 10 minutos de intervalo depois de buscas sem resultado.</string>
+    <string name="conn_reconnect">Reconectar</string>
+    <string name="conn_reconnecting">Reconectando…</string>
 </resources>

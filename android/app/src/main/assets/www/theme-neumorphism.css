@@ -201,7 +201,8 @@ html[data-theme="neumorphism"] .ru-pause,
 html[data-theme="neumorphism"] .ac-key,
 html[data-theme="neumorphism"] .ap-tile,
 html[data-theme="neumorphism"] .deck-button,
-html[data-theme="neumorphism"] .deck-hold {
+html[data-theme="neumorphism"] .deck-hold,
+html[data-theme="neumorphism"] #reconnect button {
   background: var(--card);
   border-color: transparent;
   box-shadow: var(--neu-raised-xs);
@@ -224,7 +225,8 @@ html[data-theme="neumorphism"] .ru-pause:active,
 html[data-theme="neumorphism"] .ac-key:active,
 html[data-theme="neumorphism"] .ap-tile:active,
 html[data-theme="neumorphism"] .deck-button:active,
-html[data-theme="neumorphism"] .deck-hold.held {
+html[data-theme="neumorphism"] .deck-hold.held,
+html[data-theme="neumorphism"] #reconnect button:active:not(:disabled) {
   background: var(--card);
   color: inherit;
   box-shadow: var(--neu-inset-sm);
@@ -314,6 +316,7 @@ html[data-theme="neumorphism"] body.no-shadows .card:not([data-widget-surface="g
 html[data-theme="neumorphism"] body.no-shadows .key,
 html[data-theme="neumorphism"] body.no-shadows .q-card,
 html[data-theme="neumorphism"] body.no-shadows .proc,
+html[data-theme="neumorphism"] body.no-shadows #reconnect button,
 html[data-theme="neumorphism"] body.no-shadows .ap-card { border: 1px solid rgba(255, 255, 255, .1); }
 
 /* ---------- e-ink: no soft shadows on a screen that cannot draw greys smoothly ---------- */
@@ -324,10 +327,12 @@ html[data-theme="neumorphism"] body.e-ink .proc,
 html[data-theme="neumorphism"] body.e-ink .sess,
 html[data-theme="neumorphism"] body.e-ink .track,
 html[data-theme="neumorphism"] body.e-ink .bar::before,
+html[data-theme="neumorphism"] body.e-ink #reconnect button,
 html[data-theme="neumorphism"] body.e-ink .ap-card { box-shadow: none !important; border: 1px solid var(--muted) !important; }
 
 @media (prefers-reduced-motion: reduce) {
   html[data-theme="neumorphism"] .key,
-  html[data-theme="neumorphism"] .ap-btn { transition: none; }
+  html[data-theme="neumorphism"] .ap-btn,
+  html[data-theme="neumorphism"] #reconnect button { transition: none; }
   html[data-theme="neumorphism"] .key:active { transform: none; }
 }

@@ -17,6 +17,11 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -208,6 +213,14 @@ class MainActivity : Activity(), SensorEventListener {
     private var standbyUsbReceiver: BroadcastReceiver? = null
     private var standbyScreenReceiver: BroadcastReceiver? = null
     private var screenWakeLock: PowerManager.WakeLock? = null
+    private var wifiNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private var vpnNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private var networkCallbackGen = 0
+    private val networkTracker = NetworkChangeTracker()
+    private var pausedOnce = false
+    private val networkReconnectRunnable = Runnable {
+        if (!destroyed && resumed) reconnectNow(notifyWeb = true, syncClipboard = true)
+    }
 
     /** Allow PhoneBox to stay visible and prevent the lock screen from engaging while keep-awake is active. */
     private fun applyLockScreenPolicy(keepAwake: Boolean) {
@@ -579,8 +592,8 @@ class MainActivity : Activity(), SensorEventListener {
             MainThreadWatchdog.TICK_MS, MainThreadWatchdog.TICK_MS, TimeUnit.MILLISECONDS)
         // while the agent can't be reached, the stream asks less and less often, up to every 30 s (#1035): each
         // attempt costs a connection, and the panel's own poll still notices the computer coming back
-        stream = AgentStream(link, retryMaxMs = PANEL_STREAM_RETRY_MAX_MS) { event, data ->
-            markHostAnswer()   // a beat on the live stream is proof of life too
+        stream = AgentStream(link, retryMaxMs = PANEL_STREAM_RETRY_MAX_MS, rotateOnWifi = false, closeBody = ::closeOffMainThread) { event, data ->
+            if (event != "close") markHostAnswer()   // a beat on the live stream is proof of life too
             val js = "window.onAgentStream && window.onAgentStream(${JSONObject.quote(event)}, ${JSONObject.quote(data)})"
             runOnUiThread { if (!destroyed) web.evaluateJavascript(js, null) }
         }
@@ -878,8 +891,17 @@ class MainActivity : Activity(), SensorEventListener {
                 }
             })
         }
-        val reconnect = { stream.stop(); if (resumed) stream.start() }
+        val reconnect = { reconnectNow(notifyWeb = true, syncClipboard = true) }
         var settings: AlertDialog? = null
+        body.addView(android.widget.Button(this).apply {
+            text = context.getString(R.string.conn_reconnect)
+            isAllCaps = false
+            setOnClickListener {
+                settings?.dismiss()
+                Toast.makeText(context, context.getString(R.string.conn_reconnecting), Toast.LENGTH_SHORT).show()
+                reconnect()
+            }
+        })
         // pairing another computer without a camera: the buttons of this dialog are all taken, so this one sits in the body
         body.addView(android.widget.Button(this).apply {
             text = context.getString(R.string.pair_paste)
@@ -1115,6 +1137,182 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun notifySystemTheme(view: WebView) = view.evaluateJavascript("window.onAndroidTheme && window.onAndroidTheme()", null)
 
+    private fun notifyNetworkChanged() {
+        if (!destroyed && hasWeb) {
+            web.evaluateJavascript("window.onNetworkChanged && window.onNetworkChanged()", null)
+        }
+    }
+
+    /** Closes a network stream off the main thread so chunked HTTPS teardown never hits NetworkOnMainThreadException or stalls UI. */
+    private fun closeOffMainThread(target: java.io.Closeable) {
+        val mainLooper = Looper.getMainLooper()
+        if (mainLooper != null && Looper.myLooper() === mainLooper) {
+            Thread({ try { target.close() } catch (_: Exception) {} }, "phonebox-close").apply { isDaemon = true }.start()
+        } else {
+            try { target.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun isNetworkUsable(caps: NetworkCapabilities): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)) {
+            return false
+        }
+        return true
+    }
+
+    private fun linkSignature(lp: LinkProperties?): String {
+        if (lp == null) return ""
+        val addrs = lp.linkAddresses.mapNotNull { la ->
+            la.address.hostAddress?.let { "$it/${la.prefixLength}" }
+        }
+        return NetworkChangeTracker.linkSignature(lp.interfaceName, addrs)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun currentAllowedNetworks(): Map<String, NetworkChangeTracker.NetworkState> {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return emptyMap()
+        return try {
+            val result = HashMap<String, NetworkChangeTracker.NetworkState>()
+            for (network in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(network) ?: continue
+                val kind = when {
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> NetworkChangeTracker.Kind.VPN
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) -> NetworkChangeTracker.Kind.WIFI
+                    else -> continue
+                }
+                val sig = linkSignature(cm.getLinkProperties(network))
+                result["${kind.name}:$network"] = NetworkChangeTracker.NetworkState(
+                    kind = kind,
+                    usable = isNetworkUsable(caps),
+                    linkSignature = sig,
+                )
+            }
+            result
+        } catch (_: SecurityException) {
+            emptyMap()
+        } catch (_: RuntimeException) {
+            emptyMap()
+        }
+    }
+
+    private fun makeNetworkCallback(kind: NetworkChangeTracker.Kind, gen: Int): ConnectivityManager.NetworkCallback =
+        object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val id = "${kind.name}:$network"
+                standbyHandler.post {
+                    if (destroyed || !resumed || gen != networkCallbackGen) return@post
+                    if (networkTracker.onAvailable(id, kind)) scheduleNetworkReconnect()
+                }
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                val id = "${kind.name}:$network"
+                val usable = isNetworkUsable(networkCapabilities)
+                standbyHandler.post {
+                    if (destroyed || !resumed || gen != networkCallbackGen) return@post
+                    if (networkTracker.onCapabilitiesChanged(id, kind, usable)) scheduleNetworkReconnect()
+                }
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                val id = "${kind.name}:$network"
+                val sig = linkSignature(linkProperties)
+                standbyHandler.post {
+                    if (destroyed || !resumed || gen != networkCallbackGen) return@post
+                    if (networkTracker.onLinkPropertiesChanged(id, kind, sig)) scheduleNetworkReconnect()
+                }
+            }
+
+            override fun onLost(network: Network) {
+                val id = "${kind.name}:$network"
+                standbyHandler.post {
+                    if (destroyed || !resumed || gen != networkCallbackGen) return@post
+                    if (networkTracker.onLost(id)) scheduleNetworkReconnect()
+                }
+            }
+        }
+
+    private fun scheduleNetworkReconnect() {
+        standbyHandler.removeCallbacks(networkReconnectRunnable)
+        standbyHandler.postDelayed(networkReconnectRunnable, NETWORK_RECONNECT_DEBOUNCE_MS)
+    }
+
+    private fun registerNetworkCallbacks(): Boolean {
+        val networkChanged = networkTracker.seed(currentAllowedNetworks())
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return networkChanged
+        val gen = ++networkCallbackGen
+        if (wifiNetworkCallback == null) {
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            val cb = makeNetworkCallback(NetworkChangeTracker.Kind.WIFI, gen)
+            try {
+                cm.registerNetworkCallback(req, cb)
+                wifiNetworkCallback = cb
+            } catch (e: SecurityException) {
+                Log.w("PhoneBox", "Wi-Fi network callback unavailable: $e")
+            } catch (e: RuntimeException) {
+                Log.w("PhoneBox", "Wi-Fi network callback failed: $e")
+            }
+        }
+        if (vpnNetworkCallback == null) {
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            val cb = makeNetworkCallback(NetworkChangeTracker.Kind.VPN, gen)
+            try {
+                cm.registerNetworkCallback(req, cb)
+                vpnNetworkCallback = cb
+            } catch (e: SecurityException) {
+                Log.w("PhoneBox", "VPN network callback unavailable: $e")
+            } catch (e: RuntimeException) {
+                Log.w("PhoneBox", "VPN network callback failed: $e")
+            }
+        }
+        return networkChanged
+    }
+
+    private fun unregisterNetworkCallbacks() {
+        ++networkCallbackGen
+        standbyHandler.removeCallbacks(networkReconnectRunnable)
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        wifiNetworkCallback?.let { cb ->
+            wifiNetworkCallback = null
+            if (cm != null) runCatching { cm.unregisterNetworkCallback(cb) }
+        }
+        vpnNetworkCallback?.let { cb ->
+            vpnNetworkCallback = null
+            if (cm != null) runCatching { cm.unregisterNetworkCallback(cb) }
+        }
+    }
+
+    internal fun hasRegisteredNetworkCallbacks(): Boolean = wifiNetworkCallback != null && vpnNetworkCallback != null
+    internal fun hasAnyRegisteredNetworkCallback(): Boolean = wifiNetworkCallback != null || vpnNetworkCallback != null
+
+    /**
+     * Clears cached host/socket state and restarts the live stream immediately with zero backoff.
+     * Link reset and stream restart run synchronously on the caller's thread so an immediate JS fetch
+     * after [Bridge.reconnect] never reuses a stale socket or dead host; UI/service work runs on the main thread.
+     */
+    internal fun reconnectNow(notifyWeb: Boolean = true, syncClipboard: Boolean = true) {
+        if (destroyed) return
+        link.resetConnection()
+        val restarted = stream.reconnectNow()
+        standbyHandler.removeCallbacks(networkReconnectRunnable)
+        val uiWork = Runnable {
+            if (destroyed) return@Runnable
+            if (!restarted && resumed) stream.start()
+            if (syncClipboard) ClipboardService.sync(applicationContext)
+            if (notifyWeb && resumed) notifyNetworkChanged()
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) uiWork.run()
+        else runOnUiThread(uiWork)
+    }
+
     override fun onResume() {
         super.onResume()
         ClipboardService.sync(applicationContext) // Phone bridge: starts, stops or reconnects it to match the switch
@@ -1122,6 +1320,13 @@ class MainActivity : Activity(), SensorEventListener {
         standbyApplyKeepAwake()
         AppUpdate.onPanelResumed() // back from the installer's dialog (#1274)
         if (!hasWeb) return
+        val networkChanged = registerNetworkCallbacks()
+        val returningFromPause = pausedOnce
+        pausedOnce = false
+        if (returningFromPause) {
+            if (networkChanged || link.route == AgentLink.Route.NONE) link.resetConnection()
+            else link.resetSockets()
+        }
         if (standbyMode != "off") {
             standbyHandler.removeCallbacks(standbyTick)
             standbyHandler.post(standbyTick)
@@ -1131,6 +1336,7 @@ class MainActivity : Activity(), SensorEventListener {
         standbyDismissKeyguard()
         web.onResume()
         web.evaluateJavascript("window.onAppPause && window.onAppPause(false)", null) // the panel catches up at once
+        if (returningFromPause && (networkChanged || link.route == AgentLink.Route.NONE)) notifyNetworkChanged()
         notifySystemTheme(web) // the phone's light/dark setting may have changed meanwhile
         link.searchesAutomatically = true // the automatic Wi-Fi search runs from here only, while the panel is on screen
         stream.start()
@@ -1164,6 +1370,8 @@ class MainActivity : Activity(), SensorEventListener {
             resumed = false
             torch.set(false)
         }
+        pausedOnce = true
+        unregisterNetworkCallbacks()
         releaseScreenWakeLock()
         cancelHaVoiceRequests()
         link.searchesAutomatically = false
@@ -1173,6 +1381,7 @@ class MainActivity : Activity(), SensorEventListener {
         sensors?.unregisterListener(this)
         sensorHandler.removeCallbacks(lightFlush)
         stream.stop()
+        link.trackpadSocket.close()
         // WebView.onPause() leaves JavaScript running: tell the panel to stop polling and refreshing while nobody sees it
         if (hasWeb) {
             web.evaluateJavascript("window.onAppPause && window.onAppPause(true)", null)
@@ -1184,6 +1393,7 @@ class MainActivity : Activity(), SensorEventListener {
     override fun onDestroy() {
         destroyed = true
         resumed = false
+        unregisterNetworkCallbacks()
         cancelHaVoiceRequests()
         haVoiceExecutor.shutdownNow()
         PhoneMediaMonitor.onChange = null
@@ -1686,6 +1896,13 @@ class MainActivity : Activity(), SensorEventListener {
             if (ok(key)) runOnUiThread { showConnectionSettings() }
         }
 
+        /** Drops cached host/socket state and restarts the live stream immediately with zero backoff. */
+        @JavascriptInterface
+        fun reconnect(key: String) {
+            if (!ok(key)) return
+            reconnectNow(notifyWeb = true, syncClipboard = true)
+        }
+
         /** Switches to another paired computer and reloads the panel from it. */
         @JavascriptInterface
         fun selectPc(key: String, id: String) {
@@ -1895,6 +2112,8 @@ class MainActivity : Activity(), SensorEventListener {
         private val lastRunLogged = java.util.concurrent.atomic.AtomicBoolean(false)
         /** The panel stream's longest wait between failed attempts (#1035); [AgentStream] starts at 2 s and doubles. */
         const val PANEL_STREAM_RETRY_MAX_MS = 30_000L
+        /** Coalesces rapid onAvailable + onCapabilitiesChanged + onLinkPropertiesChanged bursts into one reconnect. */
+        private const val NETWORK_RECONNECT_DEBOUNCE_MS = 250L
         private const val FD_CENSUS_KEY = "fd-census"
         private val READ_ONLY_IMAGES = setOf("/agent/api/art", "/agent/api/controls/radio-logo", "/agent/api/apps/icon", "/agent/api/discord/img", "/agent/api/shortcuts/icon",
             "/agent/api/steam/cover", "/agent/api/wallpaper")

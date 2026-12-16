@@ -15,4 +15,6 @@
     <string name="conn_not_paired">Este telemóvel ainda não está emparelhado com nenhum computador. Ligue-o uma vez ao computador ou leia o código QR de emparelhamento (definições do PhoneBox › Wi-Fi &amp; Tailscale).</string>
     <string name="conn_auto">Procurar automaticamente quando o computador não responde</string>
     <string name="conn_auto_hint">Experimenta cada endereço deste Wi-Fi (só é verificado o certificado do computador; nenhum token é enviado), o que redes de empresas ou escolas podem assinalar como uma varredura. Só enquanto o painel está no ecrã: no máximo a cada 45 segundos, até 10 minutos de intervalo depois de procuras sem resultado.</string>
+    <string name="conn_reconnect">Voltar a ligar</string>
+    <string name="conn_reconnecting">A voltar a ligar…</string>
 </resources>

@@ -118,6 +118,9 @@
       selectPc: function (key, id) {
         if (bridgeAllowed(key) && typeof id === 'string') nativeMessage('selectPc', { id: id });
       },
+      reconnect: function (key) {
+        if (bridgeAllowed(key)) nativeMessage('reconnect');
+      },
       trackpad: trackpad,
       // Kept current by PhoneBattery.swift: level and plugged only (iOS has no temperature or charger type).
       battery: function (key) {

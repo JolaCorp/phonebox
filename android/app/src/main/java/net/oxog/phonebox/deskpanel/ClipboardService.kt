@@ -114,6 +114,14 @@ class ClipboardService : Service() {
             onFailure = { code -> if (mine == generation) BridgePrefs.clipboardState = BridgeClip.stateAfterFailure(code) },
             rotateOnWifi = false,
             eventIds = eventIds,
+            closeBody = { body ->
+                val mainLooper = Looper.getMainLooper()
+                if (mainLooper != null && Looper.myLooper() === mainLooper) {
+                    Thread({ try { body.close() } catch (_: Exception) {} }, "bridge-stream-close").apply { isDaemon = true }.start()
+                } else {
+                    try { body.close() } catch (_: Exception) {}
+                }
+            },
         ) { event, data ->
             if (mine != generation) return@AgentStream
             when (event) {

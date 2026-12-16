@@ -15,4 +15,6 @@
     <string name="conn_not_paired">Questo telefono non è ancora accoppiato con un computer. Collegalo una volta al computer o scansiona il codice QR di accoppiamento (impostazioni di PhoneBox › Wi-Fi &amp; Tailscale).</string>
     <string name="conn_auto">Cerca automaticamente quando il computer non risponde</string>
     <string name="conn_auto_hint">Prova ogni indirizzo di questo Wi-Fi (si controlla solo il certificato del computer; non viene inviato alcun token), cosa che le reti di uffici o scuole possono segnalare come una scansione. Solo mentre il pannello è sullo schermo: al massimo ogni 45 secondi, fino a 10 minuti di intervallo dopo ricerche andate a vuoto.</string>
+    <string name="conn_reconnect">Riconnetti</string>
+    <string name="conn_reconnecting">Riconnessione…</string>
 </resources>

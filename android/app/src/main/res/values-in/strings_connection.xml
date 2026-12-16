@@ -15,4 +15,6 @@
     <string name="conn_not_paired">Ponsel ini belum tersanding dengan komputer. Colokkan sekali ke komputer, atau pindai kode QR penyandingan (pengaturan PhoneBox › Wi-Fi &amp; Tailscale).</string>
     <string name="conn_auto">Cari otomatis saat komputer tidak menjawab</string>
     <string name="conn_auto_hint">Mencoba setiap alamat di Wi-Fi ini (hanya sertifikat komputer yang diperiksa; tidak ada token yang dikirim), yang bisa dianggap pemindaian oleh jaringan kantor atau sekolah. Hanya saat panel tampil di layar: paling sering tiap 45 detik, hingga 10 menit sekali setelah beberapa kali tidak ketemu.</string>
+    <string name="conn_reconnect">Sambungkan ulang</string>
+    <string name="conn_reconnecting">Menyambungkan ulang…</string>
 </resources>

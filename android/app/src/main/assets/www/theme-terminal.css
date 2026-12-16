@@ -346,6 +346,8 @@ html[data-theme="terminal"] #dots { background: rgba(0, 10, 2, .85); border-colo
 html[data-theme="terminal"] #dots i { border-radius: 0; background: rgba(51, 255, 102, .28); }
 html[data-theme="terminal"] #dots i.on { background: var(--phos); }
 html[data-theme="terminal"] #offline { font-family: "PB Term", monospace; border-radius: 0; }
+html[data-theme="terminal"] #reconnect button { font-family: "PB Term", monospace; border-radius: 0; border-color: var(--phos); background: rgba(0, 14, 4, .95); color: var(--phos-hi); }
+html[data-theme="terminal"] #ovReconnect { font-family: "PB Term", monospace; border-radius: 0; }
 html[data-theme="terminal"] #nClock { font-family: "PB CRT", monospace; color: var(--phos); text-shadow: var(--phos-glow); }
 html[data-theme="terminal"] #approval button { border-radius: 0; font-family: "PB Term", monospace; }
 
@@ -375,7 +377,9 @@ html[data-theme="terminal"] body.e-ink .track,
 html[data-theme="terminal"] body.e-ink .bar::before,
 html[data-theme="terminal"] body.e-ink .fill::after,
 html[data-theme="terminal"] body.e-ink .w-media .play,
+html[data-theme="terminal"] body.e-ink #reconnect button,
 html[data-theme="terminal"] body.e-ink input[type="range"]::-webkit-slider-thumb { box-shadow: none; }
+html[data-theme="terminal"] body.e-ink #reconnect button { background: var(--bg); }
 html[data-theme="terminal"] body.e-ink .art-wrap::after { display: none; }
 /* an e-ink screen redraws on every blink: the cursor and the clock's colon stay still there too */
 html[data-theme="terminal"] body.e-ink .clock .colon,

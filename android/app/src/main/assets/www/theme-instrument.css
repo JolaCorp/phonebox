@@ -162,6 +162,8 @@ html[data-theme="instrument"] .mo-lit { filter: none; }
 html[data-theme="instrument"] .status .smini { color: var(--err); }
 html[data-theme="instrument"] .status .upd { color: var(--up); }
 html[data-theme="instrument"] .ov-tile.on { border-color: var(--signal); box-shadow: none; }
+html[data-theme="instrument"] #reconnect button { font-family: var(--ins-font); border-radius: 8px; background: var(--card-hi); border-color: var(--signal); box-shadow: 0 2px 8px rgba(0, 0, 0, .45); }
+html[data-theme="instrument"] body.e-ink #reconnect button { background: var(--bg); color: var(--text); border-color: var(--text); box-shadow: none; }
 
 /* ---------- keys: a plain key cap, the shortcut's colour as a strip along its lower edge; pressing moves it down
    instead of flashing it ---------- */

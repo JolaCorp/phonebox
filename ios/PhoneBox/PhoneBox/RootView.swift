@@ -49,6 +49,7 @@ private struct PanelScreen: View {
     let computer: PairedComputer
     @EnvironmentObject private var pairing: PairingStore
     @State private var showingOptions = false
+    @State private var reconnectNonce = 0
 
     var body: some View {
         ZStack {
@@ -66,7 +67,12 @@ private struct PanelScreen: View {
                     // that computer's layout), pairing or forgetting one (the others to ask), pairing the same computer again
                     // (new addresses or token), or a new pick (the computer to go back to, even when the pick is the computer
                     // already on screen). An outstanding probe or pick check of the old client is discarded.
-                    PanelBody(computer: computer, others: pairing.others, preferred: pairing.pickElsewhere)
+                    PanelBody(
+                        computer: computer,
+                        others: pairing.others,
+                        preferred: pairing.pickElsewhere,
+                        reconnectNonce: reconnectNonce
+                    )
                         .id(PanelIdentity(shown: computer, pick: pairing.preferredID, paired: pairing.computers))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .padding(.top, CGFloat(layout.panelTopInset))
@@ -79,7 +85,22 @@ private struct PanelScreen: View {
                             .frame(width: CGFloat(PanelChromeLayout.buttonSize), height: CGFloat(PanelChromeLayout.buttonSize))
                             .contentShape(Rectangle())
                     }
+                    .contextMenu {
+                        Button {
+                            reconnectNonce &+= 1
+                        } label: {
+                            Label("Reconnect now", systemImage: "arrow.clockwise")
+                        }
+                        Button {
+                            showingOptions = true
+                        } label: {
+                            Label("Paired computers", systemImage: "desktopcomputer")
+                        }
+                    }
                     .accessibilityLabel("Paired computers")
+                    .accessibilityAction(named: "Reconnect now") {
+                        reconnectNonce &+= 1
+                    }
                     .padding(.top, CGFloat(layout.buttonTopPadding))
                     .padding(.trailing, CGFloat(layout.buttonTrailingPadding))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
@@ -88,7 +109,7 @@ private struct PanelScreen: View {
             }
         }
         .sheet(isPresented: $showingOptions) {
-            ComputerOptionsView(computer: computer)
+            ComputerOptionsView(computer: computer, onReconnect: { reconnectNonce &+= 1 })
                 .environmentObject(pairing)
         }
     }
@@ -99,6 +120,7 @@ private struct PanelBody: View {
     let computer: PairedComputer
     let others: [PairedComputer]
     let preferred: PairedComputer?
+    let reconnectNonce: Int
     @EnvironmentObject private var pairing: PairingStore
 
     var body: some View {
@@ -106,6 +128,7 @@ private struct PanelBody: View {
             computer: computer,
             others: others,
             preferred: preferred,
+            reconnectNonce: reconnectNonce,
             onSwitch: { from, found in pairing.follow(from: from, to: found.id) },
             onSelect: { id in pairing.choose(id, from: computer.id) }
         )
@@ -114,6 +137,7 @@ private struct PanelBody: View {
 
 private struct ComputerOptionsView: View {
     let computer: PairedComputer
+    let onReconnect: () -> Void
     @EnvironmentObject private var pairing: PairingStore
     @Environment(\.dismiss) private var dismiss
     @State private var addingComputer = false
@@ -176,6 +200,12 @@ private struct ComputerOptionsView: View {
                     InfoRow("Name", value: computer.name)
                     InfoRow("Addresses", value: computer.hosts.joined(separator: ", "))
                     InfoRow("Port", value: String(computer.port))
+                    Button {
+                        onReconnect()
+                        dismiss()
+                    } label: {
+                        Label("Reconnect now", systemImage: "arrow.clockwise")
+                    }
                 }
                 Section("Certificate") {
                     Text(computer.fingerprint)

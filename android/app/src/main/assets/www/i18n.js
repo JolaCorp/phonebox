@@ -17963,6 +17963,42 @@
     CATALOG[lang] = { ...CATALOG[lang], Cline: 'Cline' };
   }
 
+  // Manual reconnect controls shown while the panel is offline.
+  const reconnectStrings = {
+    'en': ['Reconnect', 'Reconnecting…'],
+    'tr': ['Yeniden bağlan', 'Yeniden bağlanılıyor…'],
+    'de': ['Erneut verbinden', 'Verbindet neu…'],
+    'fr': ['Reconnecter', 'Reconnexion…'],
+    'es': ['Reconectar', 'Reconectando…'],
+    'it': ['Riconnetti', 'Riconnessione…'],
+    'pt': ['Voltar a ligar', 'A voltar a ligar…'],
+    'pt-BR': ['Reconectar', 'Reconectando…'],
+    'ro': ['Reconectează', 'Se reconectează…'],
+    'nl': ['Opnieuw verbinden', 'Opnieuw verbinden…'],
+    'pl': ['Połącz ponownie', 'Ponowne łączenie…'],
+    'ru': ['Переподключить', 'Переподключение…'],
+    'el': ['Επανασύνδεση', 'Επανασύνδεση…'],
+    'vi': ['Kết nối lại', 'Đang kết nối lại…'],
+    'zh': ['重新连接', '正在重新连接…'],
+    'ja': ['再接続', '再接続中…'],
+    'ko': ['다시 연결', '다시 연결 중…'],
+    'id': ['Sambungkan ulang', 'Menyambungkan ulang…'],
+    'th': ['เชื่อมต่อใหม่', 'กำลังเชื่อมต่อใหม่…'],
+    'uk': ['Перепідключити', 'Перепідключення…'],
+    'hi': ['फिर से कनेक्ट करें', 'फिर से कनेक्ट हो रहा है…'],
+    'cs': ['Znovu připojit', 'Opětovné připojování…'],
+    'ar': ['إعادة الاتصال', 'جارٍ إعادة الاتصال…'],
+    'fa': ['اتصال مجدد', 'در حال اتصال مجدد…'],
+    'zh-Hant': ['重新連線', '正在重新連線…'],
+  };
+
+  for (const [lang, [reconnect, reconnecting]] of Object.entries(reconnectStrings)) {
+    STRINGS[lang] = Object.assign(STRINGS[lang] || {}, {
+      'panel.reconnect': reconnect,
+      'panel.reconnecting': reconnecting,
+    });
+  }
+
   window.PhoneBoxI18n = Object.freeze({
     LANGUAGES,
     STRINGS,

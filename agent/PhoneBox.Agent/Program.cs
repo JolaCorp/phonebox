@@ -59,13 +59,12 @@ var configStore = new ConfigStore(configPath, ConfigStore.DefaultStatInterval);
 configStore.PersistGenerated(); // keep the Wi-Fi token stable across restarts
 var lanCfg = configStore.Get().Lan;
 var orphanNotes = ReapOrphanAgentPorts(Port, lanCfg);
-// a port Windows reserves or another program holds would stop the whole agent when it starts listening: Wi-Fi stays off
-// instead, and Settings says why (/api/lan "portProblem")
-var lanPortProblem = lanCfg.Enabled && lanCfg.Port != Port ? Lan.PortProblem(lanCfg.Port) : null;
-var bindHosts = Lan.Addresses();
-if (lanCfg.Enabled && bindHosts.Count == 0) lanPortProblem = "no-wifi";
-var lanCert = lanCfg.Enabled && lanCfg.Port != Port && lanPortProblem is null ? Lan.Certificate(configDir) : null;
-var activeLanPort = lanCert is not null ? lanCfg.Port : (int?)null;
+// Load the TLS certificate whenever Wi-Fi/VPN is configured on its own port, even if no Wi-Fi/VPN interface is up yet
+// (or the port is temporarily busy), so LanListener can bind Kestrel automatically the moment an interface connects.
+var lanCert = lanCfg.Enabled && lanCfg.Port != Port ? Lan.Certificate(configDir) : null;
+using var lanListener = lanCert is not null ? new LanListener(lanCfg.Port, lanCert) : null;
+lanListener?.Initialize();
+var activeLanPort = lanListener is not null ? lanCfg.Port : (int?)null;
 var builder = WebApplication.CreateBuilder(new WebApplicationOptions
 {
     Args = args,
@@ -77,9 +76,9 @@ builder.WebHost.ConfigureKestrel(k =>
     // percent-encoded, fit in 16 KB
     k.Limits.MaxRequestLineSize = 16 * 1024;
     k.Listen(IPAddress.Loopback, Port);
-    // Only private Wi-Fi and VPN (Tailscale, Tacete, WireGuard) addresses may serve the companion.
-    if (lanCert is not null)
-        foreach (var host in bindHosts) k.Listen(IPAddress.Parse(host), lanCfg.Port, l => l.UseHttps(lanCert));
+    // Only private Wi-Fi and VPN (Tailscale, Tacete, WireGuard) addresses may serve the companion;
+    // LanListener dynamically adds/removes exact per-IP HTTPS endpoints without binding 0.0.0.0 or wired Ethernet.
+    lanListener?.ConfigureKestrel(k);
 });
 builder.Logging.ClearProviders();
 builder.Logging.AddFilter("Microsoft", LogLevel.Warning);
@@ -89,6 +88,7 @@ builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.PropertyNamin
 
 builder.Services.AddSingleton(configStore);
 builder.Services.AddSingleton(endpoint);
+lanListener?.Register(builder.Services);
 builder.Services.AddSingleton<AudioControl>();
 builder.Services.AddSingleton<AppCatalog>();
 builder.Services.AddSingleton(_ => new ShortcutIconUploads(Path.Combine(configDir, "icons")));
@@ -361,6 +361,7 @@ app.MapGet("/api/latency", () => Results.Json(timings.Summary()));
 var browserSessions = new BrowserSessions(Path.Combine(configDir, "browsers.json"), app.Logger);
 var browserCodes = PairingCodes.ForBrowsers();
 Tuple<long, IReadOnlySet<string>, LanConfig>? browserHosts = null;
+if (lanListener is not null) lanListener.EndpointsChanged += () => Volatile.Write(ref browserHosts, null);
 IReadOnlySet<string> BrowserOwnHosts()
 {
     var lan = configStore.Get().Lan;
@@ -393,10 +394,12 @@ app.Map("/api/trackpad", (HttpContext ctx, IHostApplicationLifetime life) =>
 app.MapGet("/api/wake/macs", () => Results.Json(new { macs = WakeOnLan.LocalMacs() }));
 
 // Pairing without USB (see PairingCodes). Start and cancel are local only (settings page); the phone claims over Wi-Fi.
-app.MapPost("/api/pair/start", (ConfigStore cfg, PairingCodes codes) =>
+app.MapPost("/api/pair/start", async (ConfigStore cfg, PairingCodes codes, CancellationToken ct) =>
 {
+    if (lanListener is not null && !lanListener.IsActive)
+        await lanListener.ReconcileAsync(invalidateMacWifi: false, app.Lifetime.ApplicationStopping).WaitAsync(ct);
     var lan = cfg.Get().Lan;
-    if (!lan.Enabled || lanCert is null)
+    if (!lan.Enabled || lanCert is null || lanListener?.IsActive != true)
         return Results.Json(new { enabled = false, configured = lan.Enabled });
     var (code, expiresAt, attempt) = codes.Start(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
     var hosts = Lan.AdvertisedAddresses(lan.ExtraHosts);
@@ -424,11 +427,14 @@ app.MapPost("/api/pair/claim", (HttpRequest req, ConfigStore cfg, PairingCodes c
 // ---------------------------------------------------------------- browser panel (#41, see BrowserPanel.cs)
 // Settings › Wi-Fi & Tailscale › Add a browser: a short one-time code and the addresses to open (local only: not on any
 // phone list). The browser trades the code for its own key in a cookie at POST /api/pair/browser on the Wi-Fi port.
-app.MapPost("/api/browsers/start", (ConfigStore cfg) =>
+app.MapPost("/api/browsers/start", async (ConfigStore cfg, CancellationToken ct) =>
 {
+    if (lanListener is not null && !lanListener.IsActive)
+        await lanListener.ReconcileAsync(invalidateMacWifi: false, app.Lifetime.ApplicationStopping).WaitAsync(ct);
     var lan = cfg.Get().Lan;
-    if (!lan.Enabled || lanCert is null || !lan.BrowserPanel)
-        return Results.Json(new { enabled = false, wifi = lan.Enabled && lanCert is not null, panel = lan.BrowserPanel });
+    var wifiActive = lan.Enabled && lanCert is not null && lanListener?.IsActive == true;
+    if (!wifiActive || !lan.BrowserPanel)
+        return Results.Json(new { enabled = false, wifi = wifiActive, panel = lan.BrowserPanel });
     var (code, expiresAt, attempt) = browserCodes.Start(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
     var urls = BrowserPanel.Urls(BrowserPanel.NormalizeHosts(lan.BrowserHosts).Concat(Lan.AdvertisedAddresses(lan.ExtraHosts)).Distinct(), lanCfg.Port);
     return Results.Json(new
@@ -440,7 +446,7 @@ app.MapPost("/api/browsers/start", (ConfigStore cfg) =>
         claims = browserCodes.Claims,
         urls,
         qr = urls.Count > 0 ? PairingCodes.Svg(urls[0]) : null,
-        check = PairingCodes.Check(Lan.Fingerprint(lanCert)),
+        check = PairingCodes.Check(Lan.Fingerprint(lanCert!)),
     });
 });
 app.MapPost("/api/browsers/cancel", (long attempt) => { browserCodes.Cancel(attempt); return Results.Ok(); });
@@ -458,23 +464,34 @@ app.MapPost(BrowserPanel.ClaimPath, (HttpRequest req, HttpResponse res, ConfigSt
 // simply there.
 app.MapGet(BrowserPanel.SessionPath, () => Results.Json(new { ok = true }));
 
-app.MapGet("/api/lan", (ConfigStore cfg) => Results.Json(new
+app.MapGet("/api/lan", async (ConfigStore cfg, CancellationToken ct) =>
 {
-    configured = cfg.Get().Lan.Enabled,
-    active = lanCert is not null,
-    port = lanCfg.Port,
-    // with a port that could not be opened, only a new port (or turning Wi-Fi on again later) needs a restart;
-    // when a new Wi-Fi or VPN interface becomes active after startup, a restart binds it
-    restartNeeded = lanPortProblem == "no-wifi" ? cfg.Get().Lan.Enabled : lanPortProblem is not null
-        ? cfg.Get().Lan.Enabled && cfg.Get().Lan.Port != lanCfg.Port
-        : cfg.Get().Lan.Enabled != (lanCert is not null) || (lanCert is not null && (cfg.Get().Lan.Port != lanCfg.Port || Lan.HasUnboundAddresses(bindHosts, Lan.Addresses()))),
-    portProblem = lanPortProblem,
-    hosts = Lan.AdvertisedAddresses(cfg.Get().Lan.ExtraHosts),
-    fingerprint = lanCert is null ? null : Lan.Fingerprint(lanCert),
-    // a new saved local port applies at the next start too (the page then waits for it there); a development agent
-    // keeps its --port
-    localPortRestart = endpoint.FromArgument || cfg.Get().Port == Port ? (int?)null : cfg.Get().Port,
-}));
+    var lan = cfg.Get().Lan;
+    var currentHosts = Lan.Addresses();
+    if (lanListener is not null && lanListener.NeedsImmediateReconcile(currentHosts))
+    {
+        await lanListener.ReconcileAsync(invalidateMacWifi: false, app.Lifetime.ApplicationStopping).WaitAsync(ct);
+        currentHosts = Lan.Addresses();
+    }
+    var status = lanListener?.Status() ?? new LanListenerStatus(false, [], null);
+    return Results.Json(new
+    {
+        configured = lan.Enabled,
+        active = status.Active,
+        port = lanCfg.Port,
+        // Interfaces bind dynamically without restart; restart is only needed to enable/disable the listener
+        // or change the bound LAN port (or if an interface has not finished binding yet).
+        restartNeeded = LanListener.ComputeRestartNeeded(
+            lanListener is not null, lanCfg.Port, lan.Enabled, lan.Port,
+            status.Active, status.PortProblem, status.BoundHosts, currentHosts),
+        portProblem = status.PortProblem,
+        hosts = Lan.AdvertisedAddresses(lan.ExtraHosts),
+        fingerprint = status.Active && lanCert is not null ? Lan.Fingerprint(lanCert) : null,
+        // a new saved local port applies at the next start too (the page then waits for it there); a development agent
+        // keeps its --port
+        localPortRestart = endpoint.FromArgument || cfg.Get().Port == Port ? (int?)null : cfg.Get().Port,
+    });
+});
 
 app.MapGet("/api/update", (UpdateService upd, ConfigStore cfg, HttpRequest req) =>
     Results.Json(new { status = upd.Status(!RequestGate.IsIosApp(req.Headers), RequestGate.AppVersion(req.Headers)), auto = cfg.Get().Updates.Auto, installed = UpdateService.CanUpdateAgent }));
@@ -561,7 +578,7 @@ app.MapPut("/api/settings", async (HttpRequest req, ConfigStore cfg, ControlDeck
     // equal to the Wi-Fi port would leave Wi-Fi off. The agent's own listeners are not checked: the Wi-Fi port, which the
     // same save may move, is checked against the new local port below
     List<int> ours = [Port, current.Port];
-    if (activeLanPort is { } lanPort) ours.Add(lanPort);
+    if (activeLanPort is { } lanPort && lanListener?.IsActive == true) ours.Add(lanPort);
     if (AgentEndpoint.SaveError(body, ours, p => Lan.PortProblem(p, IPAddress.Loopback),
             p => ListeningPorts.ProgramOn(IPAddress.Loopback, p)) is { } portError)
         return Results.BadRequest(new { error = portError });
@@ -2004,13 +2021,16 @@ if (!endpoint.FromArgument)
     app.Lifetime.ApplicationStarted.Register(() => _ = Task.Run(() =>
         HookPorts.Move(configDir, Port, HookPorts.Kinds(configStore.Get()), app.Logger)));
 }
-if (lanPortProblem == "no-wifi")
-    app.Logger.LogWarning("Connect to Wi-Fi, Tailscale, Tacete, or WireGuard and restart the agent to enable phone pairing.");
-else if (lanPortProblem is not null)
+var initialLanProblem = lanListener?.Status().PortProblem;
+if (initialLanProblem == "no-wifi")
+    app.Lifetime.ApplicationStarted.Register(() => app.Logger.LogWarning(
+        "No Wi-Fi, Tailscale, Tacete, or WireGuard address is active yet; port {LanPort} will bind automatically when one connects.",
+        lanCfg.Port));
+else if (initialLanProblem is not null)
     app.Lifetime.ApplicationStarted.Register(() => app.Logger.LogWarning(
         "Wi-Fi is off: port {LanPort} could not be opened ({Problem}). Choose another port in Settings › Wi-Fi{Hint}",
-        lanCfg.Port, lanPortProblem,
-        OperatingSystem.IsWindows() && lanPortProblem == "reserved"
+        lanCfg.Port, initialLanProblem,
+        OperatingSystem.IsWindows() && initialLanProblem == "reserved"
             ? "; `netsh interface ipv4 show excludedportrange protocol=tcp` lists the ports Windows reserves" : ""));
 
 // #1008: a background service that failed stopped the host and the agent exited with 0, so launchd and systemd left it

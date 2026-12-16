@@ -13,18 +13,29 @@ struct PanelView: UIViewRepresentable {
     let others: [PairedComputer]
     /// The user's own pick when this is another computer: asked now and then, and returned to once it answers.
     let preferred: PairedComputer?
+    /// Incremented by native UI to trigger an immediate reconnect without recreating the WebView.
+    let reconnectNonce: Int
     let onSwitch: @MainActor (_ from: String, _ to: PairedComputer) -> Void
     let onSelect: @MainActor (_ id: String) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(computer: computer, others: others, preferred: preferred, onSwitch: onSwitch, onSelect: onSelect)
+        Coordinator(
+            computer: computer,
+            others: others,
+            preferred: preferred,
+            reconnectNonce: reconnectNonce,
+            onSwitch: onSwitch,
+            onSelect: onSelect
+        )
     }
 
     func makeUIView(context: Context) -> WKWebView {
         context.coordinator.makeWebView()
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.handleReconnectNonce(reconnectNonce)
+    }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
         coordinator.shutdown()
@@ -40,12 +51,15 @@ struct PanelView: UIViewRepresentable {
         private let bridgeKey: String
         private var webView: WKWebView?
         private var loaded = false
+        private var isShutDown = false
+        private var lastReconnectNonce: Int
         private var resumeObserver: NSObjectProtocol?
 
         init(
             computer: PairedComputer,
             others: [PairedComputer],
             preferred: PairedComputer?,
+            reconnectNonce: Int,
             onSwitch: @escaping @MainActor (_ from: String, _ to: PairedComputer) -> Void,
             onSelect: @escaping @MainActor (_ id: String) -> Void
         ) {
@@ -57,11 +71,23 @@ struct PanelView: UIViewRepresentable {
             self.pairedComputers = [computer] + others
             self.nativeBridge = PanelNativeBridge(bridgeKey: key, computers: [computer] + others, onSelect: onSelect)
             self.bridgeKey = key
+            self.lastReconnectNonce = reconnectNonce
             super.init()
-            // iOS suspends the app in the background: failures before and after that are not one outage
+            self.client.setNetworkChangeHandler { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.notifyNetworkChanged()
+                }
+            }
+            self.nativeBridge.onReconnect = { [weak self] in
+                self?.triggerReconnect()
+            }
+            // iOS suspends the app in the background: drop stale sockets and host state, reset outage timers,
+            // and wake the panel immediately on return to the foreground.
             resumeObserver = NotificationCenter.default.addObserver(
                 forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
-            ) { [weak client] _ in client?.appResumed() }
+            ) { [weak self] _ in
+                self?.handleForegroundResume()
+            }
         }
 
         func makeWebView() -> WKWebView {
@@ -120,9 +146,43 @@ struct PanelView: UIViewRepresentable {
             webView.load(URLRequest(url: url))
         }
 
+        func handleReconnectNonce(_ nonce: Int) {
+            guard nonce != lastReconnectNonce else { return }
+            lastReconnectNonce = nonce
+            triggerReconnect()
+        }
+
+        private func triggerReconnect() {
+            guard !isShutDown else { return }
+            client.reconnect()
+            scheduleNetworkChangedNotification()
+        }
+
+        private func handleForegroundResume() {
+            guard !isShutDown else { return }
+            client.appResumed()
+            scheduleNetworkChangedNotification()
+        }
+
+        private func scheduleNetworkChangedNotification() {
+            Task { @MainActor [weak self] in
+                self?.notifyNetworkChanged()
+            }
+        }
+
+        private func notifyNetworkChanged() {
+            guard !isShutDown else { return }
+            webView?.evaluateJavaScript(
+                "if (typeof window.onNetworkChanged === 'function') window.onNetworkChanged();"
+            )
+        }
+
         func shutdown() {
+            isShutDown = true
             if let resumeObserver { NotificationCenter.default.removeObserver(resumeObserver) }
             resumeObserver = nil
+            nativeBridge.onReconnect = nil
+            client.setNetworkChangeHandler(nil)
             battery.stop()
             proxyHandler.cancelAll()
             schemeHandler.cancelAll()

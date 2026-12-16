@@ -16,4 +16,6 @@
     <string name="conn_not_paired">This phone is not paired with a computer yet. Plug it into the computer once, or scan the pairing QR code (PhoneBox settings › Wi-Fi &amp; Tailscale).</string>
     <string name="conn_auto">Search automatically when the computer does not answer</string>
     <string name="conn_auto_hint">Tries every address of this Wi-Fi (only the computer\'s certificate is checked; no token is sent), which office or school networks may flag as a scan. Only while the panel is on screen: at most every 45 seconds, up to 10 minutes apart after misses.</string>
+    <string name="conn_reconnect">Reconnect</string>
+    <string name="conn_reconnecting">Reconnecting…</string>
 </resources>

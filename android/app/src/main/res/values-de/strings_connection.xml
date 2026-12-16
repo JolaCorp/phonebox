@@ -15,4 +15,6 @@
     <string name="conn_not_paired">Dieses Telefon ist noch mit keinem Computer gekoppelt. Schließe es einmal an den Computer an oder scanne den Kopplungs-QR-Code (PhoneBox-Einstellungen › WLAN &amp; Tailscale).</string>
     <string name="conn_auto">Automatisch suchen, wenn der Computer nicht antwortet</string>
     <string name="conn_auto_hint">Probiert jede Adresse dieses WLANs aus (geprüft wird nur das Zertifikat des Computers; es wird kein Token gesendet), was Firmen- oder Schulnetzwerke als Scan melden können. Nur solange das Panel angezeigt wird: höchstens alle 45 Sekunden, nach erfolglosen Suchen bis zu 10 Minuten Abstand.</string>
+    <string name="conn_reconnect">Neu verbinden</string>
+    <string name="conn_reconnecting">Verbinde neu…</string>
 </resources>

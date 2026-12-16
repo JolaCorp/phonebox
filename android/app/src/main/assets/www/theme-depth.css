@@ -170,7 +170,8 @@ html[data-theme="depth"] .toast,
 html[data-theme="depth"] #navCard,
 html[data-theme="depth"] #navChip,
 html[data-theme="depth"] .p-sheet,
-html[data-theme="depth"] #offline {
+html[data-theme="depth"] #offline,
+html[data-theme="depth"] #reconnect button {
   background: linear-gradient(180deg, var(--dp-sheen) 0%, transparent 50%), var(--dp-window);
   border-color: transparent;
   box-shadow: var(--dp-glass), var(--dp-sh-near);
@@ -198,6 +199,7 @@ html[data-theme="depth"] body.no-shadows .key,
 html[data-theme="depth"] body.no-shadows .q-card,
 html[data-theme="depth"] body.no-shadows .proc,
 html[data-theme="depth"] body.no-shadows #dots,
+html[data-theme="depth"] body.no-shadows #reconnect button,
 html[data-theme="depth"] body.no-shadows .ap-card { border: 1px solid rgba(255, 255, 255, .12); }
 
 /* ---------- e-ink: no translucency, sheen or soft shadows on a screen that cannot draw greys smoothly ---------- */
@@ -207,6 +209,7 @@ html[data-theme="depth"] body.e-ink .key,
 html[data-theme="depth"] body.e-ink .q-card,
 html[data-theme="depth"] body.e-ink .proc,
 html[data-theme="depth"] body.e-ink #dots,
+html[data-theme="depth"] body.e-ink #reconnect button,
 html[data-theme="depth"] body.e-ink .ap-card { background: var(--bg) !important; box-shadow: none !important; border: 1px solid var(--muted) !important; }
 html[data-theme="depth"] body.e-ink .page > .grid { transform: none !important; }
 

@@ -31,12 +31,15 @@ final class AgentClient {
 
     private let lock = NSLock()
     private var failover = Failover()
+    private var hostSelector = HostSelector()
     private var probing = false
     private var checkingPreferred = false
     private var invalidated = false
-    private var lastWorkingHost: String?
     private var probeTask: Task<Void, Never>?
     private var preferredTask: Task<Void, Never>?
+    private var probeGeneration = 0
+    private var preferredGeneration = 0
+    private var networkChangeHandler: (@Sendable () -> Void)?
     /// Counts answers from the computer on screen. A probe started before one of them is stale: the computer is back,
     /// so whatever the probe finds must not take its place.
     private var activeAnswers = 0
@@ -51,16 +54,27 @@ final class AgentClient {
         computer: PairedComputer,
         others: [PairedComputer] = [],
         preferred: PairedComputer? = nil,
-        onSwitch: @escaping @MainActor (_ from: String, _ to: PairedComputer) -> Void = { _, _ in }
+        onSwitch: @escaping @MainActor (_ from: String, _ to: PairedComputer) -> Void = { _, _ in },
+        onNetworkChanged: (@Sendable () -> Void)? = nil
     ) {
         self.computer = computer
         self.others = others
         self.preferred = preferred.flatMap { pick in others.first { $0.id == pick.id } }
         self.onSwitch = onSwitch
+        self.networkChangeHandler = onNetworkChanged
         self.pinned = PinnedSession(pin: computer.fingerprint, timeout: 8)
         self.deviceID = DeviceIdentity.deviceID
         self.appVersion = DeviceIdentity.appVersion
         self.model = DeviceIdentity.model
+        self.pinned.setNetworkChangeHandler { [weak self] in
+            self?.handleNetworkChanged()
+        }
+    }
+
+    func setNetworkChangeHandler(_ handler: (@Sendable () -> Void)?) {
+        lock.lock()
+        networkChangeHandler = invalidated ? nil : handler
+        lock.unlock()
     }
 
     /// Forwards one request. Returns nil when no address answered (the caller turns that into the panel's
@@ -94,44 +108,50 @@ final class AgentClient {
         guard !isInvalidated, !Task.isCancelled else { return nil }
 
         let (endpoints, knownWorkingHost) = orderedEndpoints()
-        let baseGetTimeout: TimeInterval = timeout.map { min(8.0, max(1.5, $0)) } ?? 8.0
-        let multipleHosts = computer.hosts.count > 1
+        guard !endpoints.isEmpty else { return nil }
+        let baseGetTimeout = HostSelector.clampedGetTimeout(timeout)
 
-        for endpoint in endpoints {
+        // When no host is known working (cold start, network change, reconnect, or after the last host failed),
+        // stagger-race read-only GETs across all Wi-Fi/VPN addresses so a dead LAN IP never traps recovery.
+        if upper == "GET", knownWorkingHost == nil, endpoints.count > 1 {
+            return await raceGet(endpoints: endpoints, pathAndQuery: pathAndQuery, timeout: baseGetTimeout)
+        }
+
+        for (index, endpoint) in endpoints.enumerated() {
             guard !isInvalidated, !Task.isCancelled else { return nil }
-            guard let url = URL(string: "https://\(endpoint.host):\(endpoint.port)\(pathAndQuery)") else { continue }
-            var request = URLRequest(url: url)
-            request.httpMethod = upper
-            // A POST can start a macro or toggle a switch: it gets the agent's long timeout, like on Android.
-            // For GETs across multiple Wi-Fi hosts, cap probing of non-preferred hosts to 2.0 s so a stalled
-            // secondary address fails over to LAN before the panel's 2.5 s request deadline.
-            if upper == "POST" {
-                request.timeoutInterval = 30
-            } else if multipleHosts, endpoint.host != knownWorkingHost {
-                request.timeoutInterval = min(baseGetTimeout, 2.0)
-            } else {
-                request.timeoutInterval = baseGetTimeout
+
+            if upper == "GET", index > 0, endpoints.count - index > 1 {
+                let remaining = Array(endpoints[index...])
+                let fallbackTimeout = HostSelector.getTimeout(
+                    baseTimeout: baseGetTimeout,
+                    hostCount: endpoints.count,
+                    isPreferred: false
+                )
+                return await raceGet(endpoints: remaining, pathAndQuery: pathAndQuery, timeout: fallbackTimeout)
             }
-            identify(&request, token: computer.token)
-            if let contentType { request.setValue(contentType, forHTTPHeaderField: "Content-Type") }
-            if let body { request.httpBody = body }
+
+            let requestTimeout: TimeInterval
+            if upper == "POST" {
+                requestTimeout = 30
+            } else {
+                requestTimeout = HostSelector.getTimeout(
+                    baseTimeout: baseGetTimeout,
+                    hostCount: endpoints.count,
+                    isPreferred: endpoint.host == knownWorkingHost
+                )
+            }
 
             do {
-                let (response, data) = try await pinned.data(for: request)
-                recordWorkingHost(endpoint.host)
-                let status = response.statusCode
-                if !(100...599).contains(status) || (300..<400).contains(status) {
-                    return AgentReply(
-                        status: 502,
-                        contentType: "application/json",
-                        body: Data("{\"error\":\"unexpected response\"}".utf8)
-                    )
-                }
-                return AgentReply(
-                    status: status,
-                    contentType: response.value(forHTTPHeaderField: "Content-Type"),
-                    body: data
+                let reply = try await sendOnce(
+                    method: upper,
+                    endpoint: endpoint,
+                    pathAndQuery: pathAndQuery,
+                    body: body,
+                    contentType: contentType,
+                    timeout: requestTimeout
                 )
+                recordWorkingHost(endpoint.host)
+                return reply
             } catch {
                 if error is CancellationError || isInvalidated || Task.isCancelled {
                     return nil
@@ -141,31 +161,109 @@ final class AgentClient {
                 if upper == "POST" {
                     if let urlError = error as? URLError,
                        urlError.code == .cannotConnectToHost || urlError.code == .cannotFindHost {
+                        recordHostFailure(endpoint.host)
                         continue
                     }
                     return nil
                 }
+                recordHostFailure(endpoint.host)
             }
         }
         return nil
     }
 
+    private func sendOnce(
+        method upper: String,
+        endpoint: (host: String, port: Int),
+        pathAndQuery: String,
+        body: Data?,
+        contentType: String?,
+        timeout: TimeInterval
+    ) async throws -> AgentReply {
+        guard let url = URL(string: "https://\(endpoint.host):\(endpoint.port)\(pathAndQuery)") else {
+            throw URLError(.badURL)
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = upper
+        request.timeoutInterval = timeout
+        identify(&request, token: computer.token)
+        if let contentType { request.setValue(contentType, forHTTPHeaderField: "Content-Type") }
+        if let body { request.httpBody = body }
+
+        let (response, data) = try await pinned.data(for: request)
+        let status = response.statusCode
+        if !(100...599).contains(status) || (300..<400).contains(status) {
+            return AgentReply(
+                status: 502,
+                contentType: "application/json",
+                body: Data("{\"error\":\"unexpected response\"}".utf8)
+            )
+        }
+        return AgentReply(
+            status: status,
+            contentType: response.value(forHTTPHeaderField: "Content-Type"),
+            body: data
+        )
+    }
+
+    /// Races read-only GETs across multiple hosts with a brief head-start for the first host so healthy LAN
+    /// answers without touching VPN, while a dead Wi-Fi IP fails over to Tailscale/Tacete/WireGuard in ~200 ms.
+    private func raceGet(
+        endpoints: [(host: String, port: Int)],
+        pathAndQuery: String,
+        timeout: TimeInterval
+    ) async -> AgentReply? {
+        await withTaskGroup(of: (host: String, reply: AgentReply)?.self) { group in
+            for (index, endpoint) in endpoints.enumerated() {
+                group.addTask { [self] in
+                    if index > 0 {
+                        try? await Task.sleep(nanoseconds: 150_000_000)
+                    }
+                    guard !self.isInvalidated, !Task.isCancelled else { return nil }
+                    do {
+                        let reply = try await self.sendOnce(
+                            method: "GET",
+                            endpoint: endpoint,
+                            pathAndQuery: pathAndQuery,
+                            body: nil,
+                            contentType: nil,
+                            timeout: timeout
+                        )
+                        return (host: endpoint.host, reply: reply)
+                    } catch {
+                        return nil
+                    }
+                }
+            }
+            for await result in group {
+                if let result {
+                    recordWorkingHost(result.host)
+                    group.cancelAll()
+                    return result.reply
+                }
+            }
+            return nil
+        }
+    }
+
     private func recordWorkingHost(_ host: String) {
         lock.lock()
-        lastWorkingHost = host
+        hostSelector.recordSuccess(host)
+        lock.unlock()
+    }
+
+    private func recordHostFailure(_ host: String) {
+        lock.lock()
+        hostSelector.recordFailure(host)
         lock.unlock()
     }
 
     /// Filter saved pairings too, including addresses from older agents.
     private func orderedEndpoints() -> (endpoints: [(host: String, port: Int)], lastWorkingHost: String?) {
         lock.lock()
-        let preferredHost = lastWorkingHost
+        let preferredHost = hostSelector.lastWorkingHost
+        let hosts = hostSelector.orderedHosts(from: computer.hosts)
         lock.unlock()
-        var hosts = computer.hosts.filter(PairLink.isLocalAddress)
-        if let preferredHost, let index = hosts.firstIndex(of: preferredHost) {
-            hosts.remove(at: index)
-            hosts.insert(preferredHost, at: 0)
-        }
         return (hosts.map { (host: $0, port: computer.port) }, preferredHost)
     }
 
@@ -185,32 +283,43 @@ final class AgentClient {
         failover.answered()
         let pick = preferred
         let check = pick != nil && !invalidated && !checkingPreferred && failover.shouldCheckPreferred(at: Date())
-        if check { checkingPreferred = true }
+        var generation = 0
+        if check {
+            checkingPreferred = true
+            preferredGeneration &+= 1
+            generation = preferredGeneration
+        }
         lock.unlock()
         guard check, let pick else { return }
 
         let task = Task.detached(priority: .utility) { [self] in
             let back = await answers(pick)
-            if finishPreferredCheck(), back { await onSwitch(computer.id, pick) }
+            if finishPreferredCheck(generation: generation), back { await onSwitch(computer.id, pick) }
         }
-        storeBackgroundTask(task, into: \.preferredTask)
+        storePreferredTask(task, generation: generation)
     }
 
-    private func storeBackgroundTask(
-        _ task: Task<Void, Never>,
-        into keyPath: ReferenceWritableKeyPath<AgentClient, Task<Void, Never>?>
-    ) {
+    private func storeProbeTask(_ task: Task<Void, Never>, generation: Int) {
         lock.lock()
-        let cancelNow = invalidated
-        if !cancelNow { self[keyPath: keyPath] = task }
+        let cancelNow = invalidated || generation != probeGeneration
+        if !cancelNow { probeTask = task }
         lock.unlock()
         if cancelNow { task.cancel() }
     }
 
-    /// Ends a check of the user's pick; false when this client was invalidated meanwhile.
-    private func finishPreferredCheck() -> Bool {
+    private func storePreferredTask(_ task: Task<Void, Never>, generation: Int) {
+        lock.lock()
+        let cancelNow = invalidated || generation != preferredGeneration
+        if !cancelNow { preferredTask = task }
+        lock.unlock()
+        if cancelNow { task.cancel() }
+    }
+
+    /// Ends a check of the user's pick; false when this client was invalidated or reset meanwhile.
+    private func finishPreferredCheck(generation: Int) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        guard generation == preferredGeneration else { return false }
         checkingPreferred = false
         preferredTask = nil
         return !invalidated
@@ -220,6 +329,8 @@ final class AgentClient {
         lock.lock()
         guard !others.isEmpty, !invalidated, !probing, failover.failed(at: Date()) else { lock.unlock(); return }
         probing = true
+        probeGeneration &+= 1
+        let generation = probeGeneration
         let startedAt = activeAnswers
         lock.unlock()
 
@@ -235,52 +346,127 @@ final class AgentClient {
             }
             // A panel that went away meanwhile (the user picked another computer, or the pairings changed) must not be
             // overruled, and neither may a computer on screen that answered again while the probe ran.
-            if finishProbe(found: found != nil, startedAt: startedAt), let found { await onSwitch(computer.id, found) }
+            if finishProbe(generation: generation, found: found != nil, startedAt: startedAt), let found {
+                await onSwitch(computer.id, found)
+            }
         }
-        storeBackgroundTask(task, into: \.probeTask)
+        storeProbeTask(task, generation: generation)
     }
 
-    /// Ends a probe; false when its result must be dropped: this client was invalidated, or the computer on screen
-    /// answered after the probe started.
-    private func finishProbe(found: Bool, startedAt: Int) -> Bool {
+    /// Ends a probe; false when its result must be dropped: this client was invalidated/reset, or the computer
+    /// on screen answered after the probe started.
+    private func finishProbe(generation: Int, found: Bool, startedAt: Int) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        guard generation == probeGeneration else { return false }
         probing = false
         probeTask = nil
         failover.probeFinished(found: found, at: Date())
         return !invalidated && activeAnswers == startedAt
     }
 
-    /// Whether a paired computer answers on one of its Wi-Fi addresses with its own certificate and
+    /// Whether a paired computer answers on one of its Wi-Fi/VPN addresses with its own certificate and
     /// accepts its token.
     private func answers(_ candidate: PairedComputer) async -> Bool {
+        let hosts = HostSelector.localHosts(from: candidate.hosts)
+        guard !hosts.isEmpty else { return false }
         let session = PinnedSession(pin: candidate.fingerprint, timeout: 4)
         defer { session.invalidate() }
-        for host in candidate.hosts where PairLink.isLocalAddress(host) {
-            guard !Task.isCancelled,
-                  let url = URL(string: "https://\(host):\(candidate.port)/api/state") else { continue }
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 4
-            identify(&request, token: candidate.token)
-            if let (response, _) = try? await session.data(for: request), response.statusCode == 200 { return true }
+        let perHostTimeout: TimeInterval = hosts.count > 1 ? 2.0 : 4.0
+        return await withTaskGroup(of: Bool.self) { group in
+            for (index, host) in hosts.enumerated() {
+                group.addTask { [self] in
+                    if index > 0 {
+                        try? await Task.sleep(nanoseconds: 150_000_000)
+                    }
+                    guard !Task.isCancelled,
+                          let url = URL(string: "https://\(host):\(candidate.port)/api/state") else { return false }
+                    var request = URLRequest(url: url)
+                    request.timeoutInterval = perHostTimeout
+                    self.identify(&request, token: candidate.token)
+                    if let (response, _) = try? await session.data(for: request), response.statusCode == 200 {
+                        return true
+                    }
+                    return false
+                }
+            }
+            for await answered in group {
+                if answered {
+                    group.cancelAll()
+                    return true
+                }
+            }
+            return false
         }
-        return false
     }
 
-    /// The app came back to the foreground: requests that failed before it was suspended don't count any more.
-    func appResumed() {
+    /// Called by PinnedSession when an allowed wireless/VPN path becomes available or changes
+    /// (PinnedSession has already replaced its URLSession connections).
+    private func handleNetworkChanged() {
         lock.lock()
-        failover.resumed()
+        guard !invalidated else {
+            lock.unlock()
+            return
+        }
+        hostSelector.reset()
+        failover.resetForReconnect()
+        probeGeneration &+= 1
+        preferredGeneration &+= 1
+        let activeProbe = probeTask
+        let activePreferred = preferredTask
+        probeTask = nil
+        preferredTask = nil
+        probing = false
+        checkingPreferred = false
+        let handler = networkChangeHandler
         lock.unlock()
+
+        activeProbe?.cancel()
+        activePreferred?.cancel()
+        handler?()
+    }
+
+    /// Clears cached host preference and failover backoff, cancels stale probes, and drops pooled connections.
+    func reconnect() {
+        lock.lock()
+        guard !invalidated else {
+            lock.unlock()
+            return
+        }
+        hostSelector.reset()
+        failover.resetForReconnect()
+        probeGeneration &+= 1
+        preferredGeneration &+= 1
+        let activeProbe = probeTask
+        let activePreferred = preferredTask
+        probeTask = nil
+        preferredTask = nil
+        probing = false
+        checkingPreferred = false
+        lock.unlock()
+
+        activeProbe?.cancel()
+        activePreferred?.cancel()
+        pinned.resetConnections()
+    }
+
+    /// The app came back to the foreground: drop stale connections, host preference, and pre-suspension outage timers.
+    func appResumed() {
+        reconnect()
     }
 
     func invalidate() {
         lock.lock()
         invalidated = true
+        networkChangeHandler = nil
+        probeGeneration &+= 1
+        preferredGeneration &+= 1
         let activeProbe = probeTask
         let activePreferred = preferredTask
         probeTask = nil
         preferredTask = nil
+        probing = false
+        checkingPreferred = false
         lock.unlock()
         activeProbe?.cancel()
         activePreferred?.cancel()

@@ -385,8 +385,33 @@ class AgentLink(private val context: Context, private val onConnectedRouteChange
         }.getOrDefault("")
     }
     private val background = Executors.newSingleThreadExecutor()
-    private val preferredHosts = PreferredWifiHosts()
+    internal val preferredHosts = PreferredWifiHosts()
     @Volatile private var factory: Pair<String, SSLSocketFactory>? = null
+
+    internal fun cachedFactory(pin: String): SSLSocketFactory =
+        factory?.takeIf { it.first == pin }?.second ?: pinnedFactory(pin).also { factory = pin to it }
+
+    internal fun hasCachedFactory(): Boolean = factory != null
+
+    /**
+     * Drops cached sockets (TLS socket factory and trackpad WebSocket) without clearing remembered host
+     * preferences. Used when waking from sleep onto the same network so half-open sockets are not reused.
+     */
+    fun resetSockets() {
+        factory = null
+        trackpadSocket.close()
+    }
+
+    /**
+     * Drops cached connection state after a network change or manual reconnect:
+     * forgets remembered hosts (so dead IPs from a previous Wi-Fi/VPN are not tried first),
+     * resets the cached TLS socket factory (so stale half-open keep-alive connections are dropped),
+     * and closes the trackpad WebSocket.
+     */
+    fun resetConnection() {
+        preferredHosts.clear()
+        resetSockets()
+    }
 
     /** An open stream: its [route], the [reply] and which computer answered ([computer]: the certificate it was pinned to). */
     class Stream(val route: Route, val reply: Reply, val computer: String)
@@ -503,20 +528,32 @@ class AgentLink(private val context: Context, private val onConnectedRouteChange
     // Never fall back to bare cellular, including after a Wi-Fi or VPN disconnect.
     @Suppress("DEPRECATION")
     private fun wifiNetworks(): List<android.net.Network> {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
-        return cm.allNetworks.filter { network ->
-            val caps = cm.getNetworkCapabilities(network) ?: return@filter false
-            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) &&
-                caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return emptyList()
+        return try {
+            cm.allNetworks.filter { network ->
+                val caps = cm.getNetworkCapabilities(network) ?: return@filter false
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) &&
+                    caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            }
+        } catch (_: SecurityException) {
+            emptyList()
+        } catch (_: RuntimeException) {
+            emptyList()
         }
     }
 
     @Suppress("DEPRECATION")
     private fun vpnNetworks(): List<android.net.Network> {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
-        return cm.allNetworks.filter { network ->
-            val caps = cm.getNetworkCapabilities(network) ?: return@filter false
-            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return emptyList()
+        return try {
+            cm.allNetworks.filter { network ->
+                val caps = cm.getNetworkCapabilities(network) ?: return@filter false
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+            }
+        } catch (_: SecurityException) {
+            emptyList()
+        } catch (_: RuntimeException) {
+            emptyList()
         }
     }
 
@@ -570,7 +607,7 @@ class AgentLink(private val context: Context, private val onConnectedRouteChange
             return null
         }
         // Reuse one socket factory per pinned certificate so HTTPS connections are kept alive between requests.
-        val f = factory?.takeIf { it.first == pin }?.second ?: pinnedFactory(pin).also { factory = pin to it }
+        val f = cachedFactory(pin)
         // Try the last working host first (remembered per computer across Wi-Fi and VPN transports).
         for (host in preferredHosts.order(pin, hosts)) {
             for (routeChoice in routesFor(host)) {
@@ -582,12 +619,16 @@ class AgentLink(private val context: Context, private val onConnectedRouteChange
                     c.setRequestProperty("Authorization", "Bearer $token")
                     headers.forEach { (name, value) -> c.setRequestProperty(name, value) }
                     val r = send(c, method, readTimeout, body, contentType)
-                    preferredHosts.remember(pin, hosts, host)
+                    if (r.transportUnknown) preferredHosts.forgetHost(pin, host)
+                    else preferredHosts.remember(pin, hosts, host)
                     return r
                 } catch (e: Exception) {
                     // try the next route or address
                 }
             }
+            // All routes for this host failed (or none were available on the current transport);
+            // evict it if remembered so roaming between Wi-Fi and VPN does not stay stuck on a dead IP.
+            preferredHosts.forgetHost(pin, host)
         }
         // none answered: the computer may have another address on this network (a different Wi-Fi), look for it
         if (isActive) maybeDiscover(pc)
@@ -611,6 +652,17 @@ class AgentLink(private val context: Context, private val onConnectedRouteChange
 
         fun forget(computer: String) {
             byComputer.remove(computer)
+        }
+
+        fun forgetHost(computer: String, host: String) {
+            val current = byComputer[computer]
+            if (current != null && current.host == host) {
+                byComputer.remove(computer, current)
+            }
+        }
+
+        fun clear() {
+            byComputer.clear()
         }
     }
 
@@ -1189,7 +1241,7 @@ class TrackpadSocket(private val link: AgentLink) {
     }
 
     private fun connect(pc: AgentLink.Pc) {
-        val hosts = link.addresses(pc)
+        val hosts = link.preferredHosts.order(pc.id, link.addresses(pc))
         val port = pc.port
         val token = pc.token
         val pin = pc.id
@@ -1262,11 +1314,21 @@ class TrackpadSocket(private val link: AgentLink) {
     }
 
     fun close(target: java.net.Socket? = null) {
-        val s = socket
-        if (target == null || s === target) {
+        val toClose: java.net.Socket?
+        synchronized(lock) {
+            val s = socket
+            if (target != null && s !== target) return
+            toClose = s
             socket = null
             out = null
-            try { s?.close() } catch (_: Exception) {}
+            if (target == null) lastAttempt = 0L
+        }
+        if (toClose == null) return
+        val mainLooper = android.os.Looper.getMainLooper()
+        if (mainLooper != null && android.os.Looper.myLooper() === mainLooper) {
+            Thread({ try { toClose.close() } catch (_: Exception) {} }, "trackpad-ws-close").apply { isDaemon = true }.start()
+        } else {
+            try { toClose.close() } catch (_: Exception) {}
         }
     }
 }

@@ -64,32 +64,85 @@ final class PinnedTrustDelegate: NSObject, URLSessionDelegate, @unchecked Sendab
     }
 }
 
-/// A URLSession that trusts exactly one certificate. Sessions are kept alive for connection reuse and
-/// invalidated by the owner when the paired computer goes away.
+/// A URLSession that trusts exactly one certificate. Sessions are kept alive for connection reuse,
+/// reset when connectivity changes or reconnect is requested, and invalidated when the paired computer goes away.
 final class PinnedSession: @unchecked Sendable {
+    private let timeout: TimeInterval
     private let delegate: PinnedTrustDelegate
-    private let session: URLSession
+    private var session: URLSession
     private let monitor = NWPathMonitor()
+    private let monitorQueue = DispatchQueue(label: "PhoneBox.WiFi")
     private var wifiAvailable: Bool?
     private var nonWiredSatisfied = false
+    private var lastSnapshot: WirelessPathSnapshot?
     private var waiting: [CheckedContinuation<Bool, Never>] = []
+    private let lock = NSLock()
+    private var invalidated = false
+    private var activeTasks = Set<URLSessionDataTask>()
+    private var networkChangeHandler: (@Sendable () -> Void)?
 
-    private func updateWifi(_ available: Bool, nonWiredSatisfied: Bool) {
+    private static func makeSession(timeout: TimeInterval, delegate: PinnedTrustDelegate) -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.allowsCellularAccess = true
+        configuration.timeoutIntervalForRequest = timeout
+        configuration.timeoutIntervalForResource = max(timeout, 30)
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.httpShouldSetCookies = false
+        configuration.urlCache = nil
+        return URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+    }
+
+    private func applyPathSnapshot(_ snapshot: WirelessPathSnapshot, allowCallback: Bool) {
         lock.lock()
-        wifiAvailable = available
-        self.nonWiredSatisfied = nonWiredSatisfied
+        guard !invalidated else {
+            lock.unlock()
+            return
+        }
+        let previous = lastSnapshot
+        let allowed = snapshot.isAllowed
+        let shouldReset = WirelessPathPolicy.shouldResetConnections(from: previous, to: snapshot)
+        let shouldNotify = allowCallback && WirelessPathPolicy.shouldTriggerReconnect(from: previous, to: snapshot)
+
+        lastSnapshot = snapshot
+        wifiAvailable = allowed
+        nonWiredSatisfied = snapshot.nonWiredSatisfied
+
         let pending = waiting
         waiting.removeAll()
-        let cancel = available ? [] : Array(activeTasks)
+
+        var oldSession: URLSession?
+        var tasksToCancel: [URLSessionDataTask] = []
+        if shouldReset {
+            oldSession = session
+            session = Self.makeSession(timeout: timeout, delegate: delegate)
+            tasksToCancel = Array(activeTasks)
+            activeTasks.removeAll()
+        } else if !allowed {
+            tasksToCancel = Array(activeTasks)
+            activeTasks.removeAll()
+        }
+        let handler = shouldNotify ? networkChangeHandler : nil
         lock.unlock()
-        for waiter in pending { waiter.resume(returning: available) }
-        for task in cancel { task.cancel() }
+
+        for waiter in pending { waiter.resume(returning: allowed) }
+        for task in tasksToCancel { task.cancel() }
+        oldSession?.invalidateAndCancel()
+        handler?()
+    }
+
+    private var canCheckVpnFallback: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !invalidated && nonWiredSatisfied
     }
 
     private func onWifi() async -> Bool {
         let initial = await withCheckedContinuation { continuation in
             lock.lock()
-            if let available = wifiAvailable {
+            if invalidated {
+                lock.unlock()
+                continuation.resume(returning: false)
+            } else if let available = wifiAvailable {
                 lock.unlock()
                 continuation.resume(returning: available)
             } else {
@@ -98,20 +151,52 @@ final class PinnedSession: @unchecked Sendable {
             }
         }
         if initial { return true }
-        lock.lock()
-        let canCheckVpn = !invalidated && nonWiredSatisfied
-        lock.unlock()
-        if canCheckVpn && Self.hasActiveVpnInterface() {
-            updateWifi(true, nonWiredSatisfied: true)
-            return true
+        if canCheckVpnFallback {
+            let vpn = Self.collectInterfaceDescriptors(wifiInterfaceNames: []).vpn
+            if !vpn.isEmpty {
+                let snapshot = WirelessPathSnapshot(
+                    satisfied: true,
+                    usesWifi: false,
+                    usesVpnTunnel: true,
+                    usesWiredEthernet: false,
+                    interfaces: vpn
+                )
+                applyPathSnapshot(snapshot, allowCallback: true)
+                return true
+            }
         }
         return false
     }
 
-    private static func hasActiveVpnInterface() -> Bool {
+    private static func snapshot(from path: NWPath) -> WirelessPathSnapshot {
+        let wifiNames = Set(path.availableInterfaces.filter { $0.type == .wifi }.map(\.name))
+        let collected = collectInterfaceDescriptors(wifiInterfaceNames: wifiNames)
+        let otherNames = path.availableInterfaces
+            .filter { $0.type == .other }
+            .map { "\($0.name):other" }
+        let vpnActive = path.usesInterfaceType(.other) || !collected.vpn.isEmpty
+        var descriptors = collected.wifi + collected.vpn
+        if collected.wifi.isEmpty && !wifiNames.isEmpty {
+            descriptors.append(contentsOf: wifiNames.map { "\($0):wifi" })
+        }
+        if collected.vpn.isEmpty && !otherNames.isEmpty {
+            descriptors.append(contentsOf: otherNames)
+        }
+        return WirelessPathSnapshot(
+            satisfied: path.status == .satisfied,
+            usesWifi: path.usesInterfaceType(.wifi),
+            usesVpnTunnel: vpnActive,
+            usesWiredEthernet: path.usesInterfaceType(.wiredEthernet),
+            interfaces: descriptors
+        )
+    }
+
+    private static func collectInterfaceDescriptors(wifiInterfaceNames: Set<String>) -> (wifi: [String], vpn: [String]) {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return false }
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return ([], []) }
         defer { freeifaddrs(first) }
+        var wifi: [String] = []
+        var vpn: [String] = []
         var cursor: UnsafeMutablePointer<ifaddrs>? = first
         while let ptr = cursor {
             defer { cursor = ptr.pointee.ifa_next }
@@ -119,7 +204,9 @@ final class PinnedSession: @unchecked Sendable {
             guard (flags & IFF_UP) != 0, (flags & IFF_RUNNING) != 0,
                   let addr = ptr.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) else { continue }
             let name = String(cString: ptr.pointee.ifa_name)
-            guard WirelessPathPolicy.isVpnInterfaceName(name) else { continue }
+            let isVpn = WirelessPathPolicy.isVpnInterfaceName(name)
+            let isWifi = wifiInterfaceNames.contains(name)
+            guard isVpn || isWifi else { continue }
             var hostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             let result = getnameinfo(
                 addr,
@@ -132,13 +219,16 @@ final class PinnedSession: @unchecked Sendable {
             )
             guard result == 0 else { continue }
             let ip = String(cString: hostBuffer)
-            if PairLink.isLocalAddress(ip) { return true }
+            guard PairLink.isLocalAddress(ip) else { continue }
+            let token = "\(name):\(ip)"
+            if isVpn {
+                vpn.append(token)
+            } else if isWifi {
+                wifi.append(token)
+            }
         }
-        return false
+        return (wifi.sorted(), vpn.sorted())
     }
-    private let lock = NSLock()
-    private var invalidated = false
-    private var activeTasks = Set<URLSessionDataTask>()
 
     private final class TaskBox: @unchecked Sendable {
         var task: URLSessionDataTask?
@@ -173,29 +263,59 @@ final class PinnedSession: @unchecked Sendable {
         }
     }
 
-    init(pin: String, timeout: TimeInterval) {
+    init(pin: String, timeout: TimeInterval, onNetworkChanged: (@Sendable () -> Void)? = nil) {
         let delegate = PinnedTrustDelegate(pin: pin)
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.allowsCellularAccess = true
-        configuration.timeoutIntervalForRequest = timeout
-        configuration.timeoutIntervalForResource = max(timeout, 30)
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        configuration.httpShouldSetCookies = false
-        configuration.urlCache = nil
+        self.timeout = timeout
         self.delegate = delegate
-        self.session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        self.session = Self.makeSession(timeout: timeout, delegate: delegate)
+        self.networkChangeHandler = onNetworkChanged
         monitor.pathUpdateHandler = { [weak self] path in
-            let vpnActive = path.usesInterfaceType(.other) || Self.hasActiveVpnInterface()
-            let nonWired = path.status == .satisfied && !path.usesInterfaceType(.wiredEthernet)
-            let allowed = WirelessPathPolicy.isAllowed(
-                satisfied: path.status == .satisfied,
-                usesWifi: path.usesInterfaceType(.wifi),
-                usesVpnTunnel: vpnActive,
-                usesWiredEthernet: path.usesInterfaceType(.wiredEthernet)
-            )
-            self?.updateWifi(allowed, nonWiredSatisfied: nonWired)
+            guard let self else { return }
+            let snapshot = Self.snapshot(from: path)
+            self.applyPathSnapshot(snapshot, allowCallback: true)
         }
-        monitor.start(queue: DispatchQueue(label: "PhoneBox.WiFi"))
+        monitor.start(queue: monitorQueue)
+    }
+
+    func setNetworkChangeHandler(_ handler: (@Sendable () -> Void)?) {
+        lock.lock()
+        networkChangeHandler = invalidated ? nil : handler
+        lock.unlock()
+    }
+
+    /// Drops dead or half-open pooled sockets by replacing the underlying URLSession and refreshes path state.
+    func resetConnections() {
+        let refreshedSnapshot: WirelessPathSnapshot? = {
+            lock.lock()
+            let canRefresh = wifiAvailable != nil && !invalidated
+            lock.unlock()
+            return canRefresh ? Self.snapshot(from: monitor.currentPath) : nil
+        }()
+
+        lock.lock()
+        guard !invalidated else {
+            lock.unlock()
+            return
+        }
+        let oldSession = session
+        session = Self.makeSession(timeout: timeout, delegate: delegate)
+        let tasksToCancel = Array(activeTasks)
+        activeTasks.removeAll()
+        var pending: [CheckedContinuation<Bool, Never>] = []
+        var allowedForPending = false
+        if let refreshedSnapshot {
+            lastSnapshot = refreshedSnapshot
+            wifiAvailable = refreshedSnapshot.isAllowed
+            nonWiredSatisfied = refreshedSnapshot.nonWiredSatisfied
+            pending = waiting
+            waiting.removeAll()
+            allowedForPending = refreshedSnapshot.isAllowed
+        }
+        lock.unlock()
+
+        for waiter in pending { waiter.resume(returning: allowedForPending) }
+        for task in tasksToCancel { task.cancel() }
+        oldSession.invalidateAndCancel()
     }
 
     var sawCertificateMismatch: Bool { delegate.sawCertificateMismatch }
@@ -213,8 +333,9 @@ final class PinnedSession: @unchecked Sendable {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
+                let currentSession = session
                 let box = TaskBox()
-                let task = session.dataTask(with: request) { [weak self, box] data, response, error in
+                let task = currentSession.dataTask(with: request) { [weak self, box] data, response, error in
                     if let self, let task = box.task {
                         self.lock.lock()
                         self.activeTasks.remove(task)
@@ -249,14 +370,19 @@ final class PinnedSession: @unchecked Sendable {
     func invalidate() {
         lock.lock()
         invalidated = true
-        let tasks = activeTasks
+        wifiAvailable = false
+        nonWiredSatisfied = false
+        networkChangeHandler = nil
+        let pending = waiting
+        waiting.removeAll()
+        let tasks = Array(activeTasks)
         activeTasks.removeAll()
+        let currentSession = session
         lock.unlock()
-        for task in tasks {
-            task.cancel()
-        }
+
         monitor.cancel()
-        updateWifi(false, nonWiredSatisfied: false)
-        session.invalidateAndCancel()
+        for waiter in pending { waiter.resume(returning: false) }
+        for task in tasks { task.cancel() }
+        currentSession.invalidateAndCancel()
     }
 }
