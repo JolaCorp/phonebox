@@ -4,7 +4,7 @@ test "${GITLAB_CI:-}" = true && test "$PWD" = "$CI_PROJECT_DIR/Harness" || exit 
 
 download() {
   echo "Downloading $2"
-  curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 --max-time 300 "$1" -o "$2"
+  curl -4 -fsSL --retry 3 --retry-all-errors --connect-timeout 20 --max-time 300 "$1" -o "$2"
   printf '%s  %s\n' "$3" "$2" | "$4" -c -
 }
 
@@ -14,7 +14,7 @@ download_any() {
   local url
   for url in "$@"; do
     echo "Downloading $out from $url"
-    if curl -fsSL --retry 2 --retry-all-errors --connect-timeout 15 --max-time 180 "$url" -o "$out" \
+    if curl -4 -fsSL --retry 2 --retry-all-errors --connect-timeout 20 --max-time 240 "$url" -o "$out" \
       && printf '%s  %s\n' "$digest" "$out" | "$hasher" -c -; then
       return 0
     fi
@@ -61,13 +61,17 @@ case "$1" in
     bash "$manager" --sdk_root="$ANDROID_HOME" 'platforms;android-35' 'build-tools;34.0.0' 'build-tools;35.0.0'
     bt="$ANDROID_HOME/build-tools/35.0.0"
     if [[ $1 == android ]]; then
-      # Try official Gradle distribution first, falling back to Huawei Cloud mirror if needed.
+      # Try official GitHub release first, then Gradle/mirror fallbacks with IPv4 forced.
       wrapper=android/gradle/wrapper/gradle-wrapper.properties
       digest=$(sed -n 's/^distributionSha256Sum=//p' "$wrapper")
       download_any gradle-8.11.1-bin.zip "$digest" sha256sum \
+        https://github.com/gradle/gradle-distributions/releases/download/v8.11.1/gradle-8.11.1-bin.zip \
         https://services.gradle.org/distributions/gradle-8.11.1-bin.zip \
+        https://downloads.gradle.org/distributions/gradle-8.11.1-bin.zip \
+        https://mirrors.cloud.tencent.com/gradle/gradle-8.11.1-bin.zip \
         https://repo.huaweicloud.com/gradle/gradle-8.11.1-bin.zip
       sed -i "s|^distributionUrl=.*|distributionUrl=file://$HOME/gradle-8.11.1-bin.zip|" "$wrapper"
+      export GRADLE_OPTS="${GRADLE_OPTS:-} -Djava.net.preferIPv4Stack=true"
       (cd android && bash gradlew --no-daemon --max-workers=3 testDebugUnitTest assembleRelease)
       cp android/app/build/outputs/apk/release/app-release-unsigned.apk panel-unsigned.apk
       sha256sum panel-unsigned.apk | tee panel-unsigned.sha256
