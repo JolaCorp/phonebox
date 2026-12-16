@@ -2,7 +2,8 @@ import Foundation
 import PhoneBoxKit
 
 enum PairingError: LocalizedError, Equatable {
-    case unreachable(computer: String, hosts: [String])
+    case unreachable(computer: String, hosts: [String], detail: String? = nil)
+    case wirelessOrVpnRequired
     case codeRejected(computer: String)
     case badAnswer(computer: String, status: Int)
     case wrongCertificate(computer: String)
@@ -10,8 +11,14 @@ enum PairingError: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
-        case let .unreachable(computer, hosts):
-            return "Could not reach \(computer) at \(hosts.joined(separator: ", ")). Check that both devices are on the same Wi-Fi network or connected via Tailscale, Tacete, or WireGuard, that Wi-Fi & VPN pairing is switched on, and that iOS allowed PhoneBox to use the local network."
+        case let .unreachable(computer, hosts, detail):
+            let base = "Could not reach \(computer) at \(hosts.joined(separator: ", ")). Check that both devices are on the same Wi-Fi network or connected via Tailscale, Tacete, or WireGuard, that Wi-Fi & VPN pairing is switched on, and that iOS allowed PhoneBox to use the local network."
+            if let detail, !detail.isEmpty {
+                return "\(base) (\(detail))"
+            }
+            return base
+        case .wirelessOrVpnRequired:
+            return "PhoneBox only pairs over Wi-Fi, Tailscale, Tacete, or WireGuard. Connect to Wi-Fi or turn on your VPN and try again."
         case let .codeRejected(computer):
             return "\(computer) refused the one-time pairing code. A code works once and expires after five minutes; start pairing again on the computer."
         case let .badAnswer(computer, status):
@@ -37,13 +44,20 @@ struct PairingService {
         let hosts: [String]?
     }
 
+    private enum ProbeResult {
+        case reached(String)
+        case failed(wirelessRequired: Bool, reason: String?)
+    }
+
     func claim(link: PairLink) async throws -> PairedComputer {
-        let pinned = PinnedSession(pin: link.fingerprint, timeout: 8)
+        let orderedHosts = try await findReachableOrder(for: link)
+
+        let pinned = PinnedSession(pin: link.fingerprint, timeout: 8, resetOnPathChange: false)
         defer { pinned.invalidate() }
 
         var failure = PairingError.unreachable(computer: link.computerName, hosts: link.hosts)
 
-        for host in link.hosts {
+        for host in orderedHosts {
             guard let url = URL(string: "https://\(host):\(link.port)/api/pair/claim") else { continue }
 
             var request = URLRequest(url: url)
@@ -60,10 +74,18 @@ struct PairingService {
             let result: (HTTPURLResponse, Data)
             do {
                 result = try await pinned.data(for: request)
+            } catch PinnedSessionError.wirelessOrVpnRequired {
+                throw PairingError.wirelessOrVpnRequired
             } catch {
-                failure = pinned.sawCertificateMismatch
-                    ? .wrongCertificate(computer: link.computerName)
-                    : .unreachable(computer: link.computerName, hosts: link.hosts)
+                if pinned.sawCertificateMismatch {
+                    failure = .wrongCertificate(computer: link.computerName)
+                } else if case .unreachable = failure {
+                    failure = .unreachable(
+                        computer: link.computerName,
+                        hosts: link.hosts,
+                        detail: Self.conciseReason(from: error)
+                    )
+                }
                 continue
             }
 
@@ -103,5 +125,83 @@ struct PairingService {
         }
 
         throw failure
+    }
+
+    /// Stagger-probes `/api/state` across all candidate hosts so a dead Wi-Fi or stale VPN address does not burn 8 s
+    /// sequentially or consume the one-time pairing code before finding the live pinned interface.
+    private func findReachableOrder(for link: PairLink) async throws -> [String] {
+        guard !link.hosts.isEmpty else {
+            throw PairingError.unreachable(computer: link.computerName, hosts: link.hosts)
+        }
+        let probeSession = PinnedSession(pin: link.fingerprint, timeout: 4, resetOnPathChange: false)
+        defer { probeSession.invalidate() }
+
+        return try await withThrowingTaskGroup(of: ProbeResult.self) { group in
+            for (index, host) in link.hosts.enumerated() {
+                group.addTask {
+                    if index > 0 {
+                        try? await Task.sleep(nanoseconds: 150_000_000)
+                    }
+                    guard !Task.isCancelled,
+                          let url = URL(string: "https://\(host):\(link.port)/api/state") else {
+                        return .failed(wirelessRequired: false, reason: nil)
+                    }
+                    var request = URLRequest(url: url)
+                    request.httpMethod = "GET"
+                    request.timeoutInterval = 4
+                    do {
+                        _ = try await probeSession.data(for: request)
+                        return .reached(host)
+                    } catch PinnedSessionError.wirelessOrVpnRequired {
+                        return .failed(wirelessRequired: true, reason: nil)
+                    } catch {
+                        return .failed(wirelessRequired: false, reason: Self.conciseReason(from: error))
+                    }
+                }
+            }
+
+            var wirelessRequired = false
+            var lastReason: String?
+            for try await outcome in group {
+                switch outcome {
+                case let .reached(winner):
+                    group.cancelAll()
+                    return [winner] + link.hosts.filter { $0 != winner }
+                case let .failed(wireless, reason):
+                    wirelessRequired = wirelessRequired || wireless
+                    if let reason, !reason.isEmpty {
+                        lastReason = reason
+                    }
+                }
+            }
+
+            if wirelessRequired {
+                throw PairingError.wirelessOrVpnRequired
+            }
+            if probeSession.sawCertificateMismatch {
+                throw PairingError.wrongCertificate(computer: link.computerName)
+            }
+            throw PairingError.unreachable(
+                computer: link.computerName,
+                hosts: link.hosts,
+                detail: lastReason
+            )
+        }
+    }
+
+    private static func conciseReason(from error: Error) -> String {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut:
+                return "timed out"
+            case .cannotConnectToHost:
+                return "connection refused or blocked"
+            case .notConnectedToInternet, .networkConnectionLost:
+                return "network unavailable"
+            default:
+                return urlError.localizedDescription
+            }
+        }
+        return error.localizedDescription
     }
 }

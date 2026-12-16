@@ -5,6 +5,10 @@ import CryptoKit
 import Darwin
 import PhoneBoxKit
 
+enum PinnedSessionError: Error, Equatable {
+    case wirelessOrVpnRequired
+}
+
 /// Evaluates the agent's self-signed TLS certificate by its SHA-256 pin and nothing else.
 ///
 /// The agent's certificate is self-signed with `CN=PhoneBox agent (<computer>)`, so the normal host-name and
@@ -68,12 +72,12 @@ final class PinnedTrustDelegate: NSObject, URLSessionDelegate, @unchecked Sendab
 /// reset when connectivity changes or reconnect is requested, and invalidated when the paired computer goes away.
 final class PinnedSession: @unchecked Sendable {
     private let timeout: TimeInterval
+    private let resetOnPathChange: Bool
     private let delegate: PinnedTrustDelegate
     private var session: URLSession
     private let monitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "PhoneBox.WiFi")
     private var wifiAvailable: Bool?
-    private var nonWiredSatisfied = false
     private var lastSnapshot: WirelessPathSnapshot?
     private var waiting: [CheckedContinuation<Bool, Never>] = []
     private let lock = NSLock()
@@ -100,12 +104,11 @@ final class PinnedSession: @unchecked Sendable {
         }
         let previous = lastSnapshot
         let allowed = snapshot.isAllowed
-        let shouldReset = WirelessPathPolicy.shouldResetConnections(from: previous, to: snapshot)
+        let shouldReset = resetOnPathChange && WirelessPathPolicy.shouldResetConnections(from: previous, to: snapshot)
         let shouldNotify = allowCallback && WirelessPathPolicy.shouldTriggerReconnect(from: previous, to: snapshot)
 
         lastSnapshot = snapshot
         wifiAvailable = allowed
-        nonWiredSatisfied = snapshot.nonWiredSatisfied
 
         let pending = waiting
         waiting.removeAll()
@@ -133,7 +136,7 @@ final class PinnedSession: @unchecked Sendable {
     private var canCheckVpnFallback: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return !invalidated && nonWiredSatisfied
+        return !invalidated && !(lastSnapshot?.usesWiredEthernet ?? false)
     }
 
     private func onWifi() async -> Bool {
@@ -175,6 +178,9 @@ final class PinnedSession: @unchecked Sendable {
             .filter { $0.type == .other }
             .map { "\($0.name):other" }
         let vpnActive = path.usesInterfaceType(.other) || !collected.vpn.isEmpty
+        let hasLocalWirelessOrVpn = !collected.wifi.isEmpty || !collected.vpn.isEmpty
+        let effectiveSatisfied = (path.status == .satisfied) || hasLocalWirelessOrVpn
+        let wifiActive = path.usesInterfaceType(.wifi) || !collected.wifi.isEmpty
         var descriptors = collected.wifi + collected.vpn
         if collected.wifi.isEmpty && !wifiNames.isEmpty {
             descriptors.append(contentsOf: wifiNames.map { "\($0):wifi" })
@@ -183,8 +189,8 @@ final class PinnedSession: @unchecked Sendable {
             descriptors.append(contentsOf: otherNames)
         }
         return WirelessPathSnapshot(
-            satisfied: path.status == .satisfied,
-            usesWifi: path.usesInterfaceType(.wifi),
+            satisfied: effectiveSatisfied,
+            usesWifi: wifiActive,
             usesVpnTunnel: vpnActive,
             usesWiredEthernet: path.usesInterfaceType(.wiredEthernet),
             interfaces: descriptors
@@ -263,9 +269,15 @@ final class PinnedSession: @unchecked Sendable {
         }
     }
 
-    init(pin: String, timeout: TimeInterval, onNetworkChanged: (@Sendable () -> Void)? = nil) {
+    init(
+        pin: String,
+        timeout: TimeInterval,
+        resetOnPathChange: Bool = true,
+        onNetworkChanged: (@Sendable () -> Void)? = nil
+    ) {
         let delegate = PinnedTrustDelegate(pin: pin)
         self.timeout = timeout
+        self.resetOnPathChange = resetOnPathChange
         self.delegate = delegate
         self.session = Self.makeSession(timeout: timeout, delegate: delegate)
         self.networkChangeHandler = onNetworkChanged
@@ -306,7 +318,6 @@ final class PinnedSession: @unchecked Sendable {
         if let refreshedSnapshot {
             lastSnapshot = refreshedSnapshot
             wifiAvailable = refreshedSnapshot.isAllowed
-            nonWiredSatisfied = refreshedSnapshot.nonWiredSatisfied
             pending = waiting
             waiting.removeAll()
             allowedForPending = refreshedSnapshot.isAllowed
@@ -323,14 +334,19 @@ final class PinnedSession: @unchecked Sendable {
     func resetMismatch() { delegate.resetMismatch() }
 
     func data(for request: URLRequest) async throws -> (HTTPURLResponse, Data) {
-        guard await onWifi() else { throw URLError(.notConnectedToInternet) }
+        guard await onWifi() else { throw PinnedSessionError.wirelessOrVpnRequired }
         let handle = CancellationHandle()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
-                if invalidated || wifiAvailable != true || Task.isCancelled || handle.isCancelled {
+                if invalidated || Task.isCancelled || handle.isCancelled {
                     lock.unlock()
                     continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if wifiAvailable != true {
+                    lock.unlock()
+                    continuation.resume(throwing: PinnedSessionError.wirelessOrVpnRequired)
                     return
                 }
                 let currentSession = session
@@ -371,7 +387,6 @@ final class PinnedSession: @unchecked Sendable {
         lock.lock()
         invalidated = true
         wifiAvailable = false
-        nonWiredSatisfied = false
         networkChangeHandler = nil
         let pending = waiting
         waiting.removeAll()

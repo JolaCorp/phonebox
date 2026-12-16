@@ -41,7 +41,7 @@ case "$1" in
   android|sign)
     test "${CI_DEBUG_TRACE:-false}" != true
     if [[ $1 == sign ]]; then
-      test -f "${PHONEBOX_ANDROID_SIGNING_CREDENTIAL:?Missing protected Android signing file}"
+      test -n "${PHONEBOX_ANDROID_SIGNING_CREDENTIAL:?Missing protected Android signing credential}"
       sha256sum -c panel-unsigned.sha256
     else
       test -z "${PHONEBOX_ANDROID_SIGNING_CREDENTIAL:-}"
@@ -78,15 +78,45 @@ case "$1" in
     else
       umask 077
       python3 -B - "$bt" <<'PYTHON'
-import base64, json, os, pathlib, subprocess, sys, tempfile
+import base64, hashlib, json, os, pathlib, ssl, subprocess, sys, tempfile
+EXPECTED_CERT_SHA256 = "5ea2f60a8281fc2f4c3c2903437b90fad7678d42fb7d0a8338082f24d71f6ec8"
 bt = pathlib.Path(sys.argv[1])
+raw = os.environ.pop("PHONEBOX_ANDROID_SIGNING_CREDENTIAL", "").strip()
+if not raw:
+    raise SystemExit("Missing protected Android signing credential")
+try:
+    if raw.startswith("{"):
+        credential = json.loads(raw)
+    elif pathlib.Path(raw).is_file():
+        credential = json.loads(pathlib.Path(raw).read_text(encoding="utf-8"))
+    else:
+        raise ValueError("unrecognized credential format")
+    if credential.get("project") not in (None, "phonebox") or credential.get("stage") not in (None, "dev"):
+        raise ValueError("foreign signing identity")
+    key_b64 = credential.get("private_key_pkcs8_base64") or credential.get("private_key_der")
+    if not key_b64:
+        raise ValueError("missing private key field")
+    key_bytes = base64.b64decode(key_b64, validate=True)
+    if "certificate_der_base64" in credential:
+        cert_der = base64.b64decode(credential["certificate_der_base64"], validate=True)
+        cert_pem = ssl.DER_cert_to_PEM_cert(cert_der)
+    elif "certificate_pem" in credential:
+        cert_pem = str(credential["certificate_pem"])
+        cert_der = ssl.PEM_cert_to_DER_cert(cert_pem)
+    else:
+        raise ValueError("missing certificate field")
+    if hashlib.sha256(cert_der).hexdigest() != EXPECTED_CERT_SHA256:
+        raise ValueError("certificate fingerprint mismatch")
+except Exception as exc:
+    raise SystemExit(f"Invalid protected Android signing credential: {type(exc).__name__}") from None
 with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as tmp:
-    key, cert = pathlib.Path(tmp)/"key.pk8", pathlib.Path(tmp)/"cert.pem"
-    credential = json.loads(pathlib.Path(os.environ["PHONEBOX_ANDROID_SIGNING_CREDENTIAL"]).read_text())
-    key.write_bytes(base64.b64decode(credential["private_key_der"]))
-    cert.write_text(credential["certificate_pem"])
-    subprocess.run([bt/"apksigner", "sign", "--key", key, "--cert", cert,
-                    "--out", "panel.apk", "panel-unsigned.apk"], check=True)
+    tmp_dir = pathlib.Path(tmp)
+    key, cert, aligned = tmp_dir / "key.pk8", tmp_dir / "cert.pem", tmp_dir / "panel-aligned.apk"
+    key.write_bytes(key_bytes)
+    cert.write_text(cert_pem, encoding="utf-8")
+    subprocess.run([str(bt / "zipalign"), "-f", "4", "panel-unsigned.apk", str(aligned)], check=True)
+    subprocess.run([str(bt / "apksigner"), "sign", "--key", str(key), "--cert", str(cert),
+                    "--out", "panel.apk", str(aligned)], check=True)
 PYTHON
       "$bt/apksigner" verify --print-certs panel.apk | grep -F 'certificate SHA-256 digest: 5ea2f60a8281fc2f4c3c2903437b90fad7678d42fb7d0a8338082f24d71f6ec8'
       "$bt/zipalign" -c 4 panel.apk

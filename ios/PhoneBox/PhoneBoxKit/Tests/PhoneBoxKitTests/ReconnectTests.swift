@@ -193,4 +193,42 @@ final class ReconnectTests: XCTestCase {
         XCTAssertFalse(WirelessPathPolicy.shouldTriggerReconnect(from: wifiAndVpn, to: wifiAndVpnSameReordered))
         XCTAssertFalse(WirelessPathPolicy.shouldResetConnections(from: wifiAndVpn, to: wifiAndVpnSameReordered))
     }
+
+    func testSnapshotRejectsCellularAndWiredEvenWithInterfacesPresent() {
+        let cellularWithInterface = WirelessPathSnapshot(
+            satisfied: true,
+            usesWifi: false,
+            usesVpnTunnel: false,
+            usesWiredEthernet: false,
+            interfaces: ["en0:192.168.0.25"]
+        )
+        XCTAssertFalse(cellularWithInterface.isAllowed)
+
+        let wiredWithVpn = WirelessPathSnapshot(
+            satisfied: true,
+            usesWifi: false,
+            usesVpnTunnel: true,
+            usesWiredEthernet: true,
+            interfaces: ["utun4:100.91.119.38"]
+        )
+        XCTAssertFalse(wiredWithVpn.isAllowed)
+
+        let wifiAndVpnAllowed = WirelessPathSnapshot(
+            satisfied: true,
+            usesWifi: true,
+            usesVpnTunnel: true,
+            usesWiredEthernet: false,
+            interfaces: ["en0:192.168.0.25", "utun4:100.91.119.38"]
+        )
+        XCTAssertTrue(wifiAndVpnAllowed.isAllowed)
+
+        let vpnOverCellularAllowed = WirelessPathSnapshot(
+            satisfied: true,
+            usesWifi: false,
+            usesVpnTunnel: true,
+            usesWiredEthernet: false,
+            interfaces: ["utun4:100.91.119.38"]
+        )
+        XCTAssertTrue(vpnOverCellularAllowed.isAllowed)
+    }
 }
