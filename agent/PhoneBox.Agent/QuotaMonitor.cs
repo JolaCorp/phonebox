@@ -469,7 +469,7 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
             {
                 wakes = Wake.Count;
                 var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                var ok = await RefreshOverviewOnceAsync(() => ToolProcess.Find("codexbar"), CodexBar.ReadCostAsync, now, ct);
+                var ok = await RefreshOverviewOnceAsync(CodexBar.FindCli, CodexBar.ReadCostAsync, now, ct);
                 next = Environment.TickCount64 + (ok ? 1_200_000 : 300_000);
             }
             await Wake.Delay(TimeSpan.FromSeconds(5), ct);
@@ -708,7 +708,7 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
                     await refreshCodexBar(ct);
                 else
                 {
-                    var path = ToolProcess.Find("codexbar");
+                    var path = CodexBar.FindCli();
                     if (path is null)
                         _external = _external.Select(p => p with { Error = "CodexBar is not installed" }).ToList();
                     else
@@ -822,6 +822,8 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
     internal const long ClaudeCliRefreshCooldownMs = 15 * 60_000;
     internal const long ClaudeCliManualRefreshCooldownMs = 60_000;
 
+    internal TimeProvider ClaudeClock { get; init; } = TimeProvider.System;
+
     private int _claudeOffline;         // consecutive requests that could not reach the server
     private string? _claudeRefused;     // fingerprint of the token the server refused (never the token itself)
     private long _claudeRefusedAt;
@@ -931,7 +933,7 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
         _claudeCredsReadAt = nowMs;
         var bypassShared = _claudeBypassShared;
         _claudeBypassShared = false;
-        var clock = System.Diagnostics.Stopwatch.StartNew(); // the reads below (the Keychain, the shared files) take time too
+        var started = ClaudeClock.GetTimestamp(); // the reads below (the Keychain, the shared files) take time too
 
         var (json, fromKeychain, ioError) = await ReadClaudeCredentialsAsync(nowMs, ct);
         if (ioError) return;
@@ -1011,7 +1013,7 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
         if (AdoptShared(plan, print, nowMs, bypassShared || tokenChanged) || nowMs < _claudeNextAt) return;
 
         var (result, retryAfter) = await FetchClaude(plan, token, nowMs, ct);
-        var answeredMs = nowMs + clock.ElapsedMilliseconds;
+        var answeredMs = nowMs + (long)ClaudeClock.GetElapsedTime(started).TotalMilliseconds;
         long next;
         switch (result)
         {

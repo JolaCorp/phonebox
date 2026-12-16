@@ -23,7 +23,7 @@ import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.X509TrustManager
 
 /** Each paired computer has a pinned certificate and a token. All panel traffic uses Wi-Fi or VPN (Tailscale, Tacete, WireGuard). */
-class AgentLink(private val context: Context) {
+class AgentLink(private val context: Context, private val onConnectedRouteChanged: () -> Unit = {}) {
 
     /** [transportUnknown]: the request may or may not have reached the computer (a POST whose write or answer was cut). */
     class Reply(val code: Int, val contentType: String?, val body: InputStream, val headers: Map<String, String> = emptyMap(),
@@ -33,6 +33,24 @@ class AgentLink(private val context: Context) {
 
     @Volatile var route: Route = Route.NONE
         private set
+
+    private data class ConnectedRoute(val computer: String, val route: Route)
+    @Volatile private var connectedRoute: ConnectedRoute? = null
+
+    /** A transient failure leaves the selected computer's route available to standby. */
+    val lastConnectedRoute: Route
+        get() = connectedRoute?.takeIf { it.computer == activePc()?.id }?.route ?: Route.NONE
+
+    @Synchronized
+    internal fun recordRoute(value: Route, computer: String? = null) {
+        route = value
+        // Requests can finish after the user has selected a different computer.
+        if (value == Route.NONE || computer == null || computer != activePc()?.id) return
+        val connected = ConnectedRoute(computer, value)
+        if (connected == connectedRoute) return
+        connectedRoute = connected
+        onConnectedRouteChanged()
+    }
 
     private val prefs = context.getSharedPreferences(PAIRING_PREFS, Context.MODE_PRIVATE)
 
@@ -81,12 +99,17 @@ class AgentLink(private val context: Context) {
     private fun savePcs(list: List<Pc>, active: String?) {
         // a computer that leaves the list (forgotten, Wi-Fi turned off on it, replaced by another certificate with the
         // same name) takes its typed and found addresses with it; a refresh of the same id keeps them
+        val previous = activePc()?.id
         val gone = pcs.map { it.id }.toSet() - list.map { it.id }.toSet()
         pcs = list
         activeId = active
         val edit = prefs.edit().putString("pcs", JSONArray().apply { list.forEach { put(it.json()) } }.toString()).putString("active", active)
-        gone.forEach { edit.remove(manualKey(it)).remove(foundKey(it)).remove(lookKey(it)) }
+        gone.forEach {
+            edit.remove(manualKey(it)).remove(foundKey(it)).remove(lookKey(it))
+            preferredHosts.forget(it)
+        }
         edit.apply()
+        if (previous != activePc()?.id) onConnectedRouteChanged()
     }
 
     internal fun activePc(): Pc? = pcs.firstOrNull { it.id == activeId } ?: pcs.firstOrNull()
@@ -138,7 +161,6 @@ class AgentLink(private val context: Context) {
         if (pcs.none { it.id == id }) return false
         savePcs(pcs, id)
         factory = null
-        preferredHost = 0
         trackpadSocket.close()
         return true
     }
@@ -221,7 +243,8 @@ class AgentLink(private val context: Context) {
             if (closed || !stillPaired(id)) return null
             prefs.edit().putString(manualKey(id), list.joinToString(",")).apply()
         }
-        if (activePc()?.id == id) { preferredHost = 0; trackpadSocket.close() }
+        preferredHosts.forget(id)
+        if (activePc()?.id == id) trackpadSocket.close()
         return list
     }
 
@@ -294,7 +317,8 @@ class AgentLink(private val context: Context) {
             if (!stillPaired(pc.id)) return null
             prefs.edit().putString(foundKey(pc.id), host).apply()
         }
-        if (activePc()?.id == pc.id) { preferredHost = 0; trackpadSocket.close() }
+        preferredHosts.forget(pc.id)
+        if (activePc()?.id == pc.id) trackpadSocket.close()
         return host
     }
 
@@ -361,7 +385,7 @@ class AgentLink(private val context: Context) {
         }.getOrDefault("")
     }
     private val background = Executors.newSingleThreadExecutor()
-    @Volatile private var preferredHost = 0
+    private val preferredHosts = PreferredWifiHosts()
     @Volatile private var factory: Pair<String, SSLSocketFactory>? = null
 
     /** An open stream: its [route], the [reply] and which computer answered ([computer]: the certificate it was pinned to). */
@@ -376,7 +400,7 @@ class AgentLink(private val context: Context) {
         fun resume(computer: String) = resumeFor(computer)?.let { mapOf("Last-Event-ID" to it) } ?: emptyMap()
         val pc = activePc() ?: return null
         val reply = wifi("GET", path, readTimeoutMs, null, null, target = pc, headers = resume(pc.id)) ?: return null
-        route = Route.WIFI
+        recordRoute(Route.WIFI, pc.id)
         return Stream(Route.WIFI, reply, pc.id)
     }
 
@@ -404,12 +428,13 @@ class AgentLink(private val context: Context) {
 
     fun request(method: String, pathAndQuery: String, body: ByteArray?, contentType: String?,
                 readTimeoutMs: Int = REQUEST_READ_TIMEOUT): Reply {
-        wifi(method, pathAndQuery, readTimeoutMs, body, contentType)?.let {
-            route = Route.WIFI
+        val paired = activePc()
+        paired?.let { wifi(method, pathAndQuery, readTimeoutMs, body, contentType, target = it) }?.let {
+            recordRoute(Route.WIFI, paired.id)
             maybeRefreshMacs()
             return it
         }
-        route = Route.NONE
+        recordRoute(Route.NONE)
         return Reply(503, "application/json", ByteArrayInputStream("""{"error":"offline"}""".toByteArray()))
     }
 
@@ -546,11 +571,8 @@ class AgentLink(private val context: Context) {
         }
         // Reuse one socket factory per pinned certificate so HTTPS connections are kept alive between requests.
         val f = factory?.takeIf { it.first == pin }?.second ?: pinnedFactory(pin).also { factory = pin to it }
-        // Start with the address that worked last time.
-        // (preferredHost indexes the active computer's addresses, so another computer neither uses nor sets it)
-        val order = hosts.indices.sortedBy { if (target == null && it == preferredHost) -1 else it }
-        for (i in order) {
-            val host = hosts[i]
+        // Try the last working host first (remembered per computer across Wi-Fi and VPN transports).
+        for (host in preferredHosts.order(pin, hosts)) {
             for (routeChoice in routesFor(host)) {
                 try {
                     val c = openHttpsConnection(URL("https://$host:$port$pathAndQuery"), routeChoice)
@@ -560,7 +582,7 @@ class AgentLink(private val context: Context) {
                     c.setRequestProperty("Authorization", "Bearer $token")
                     headers.forEach { (name, value) -> c.setRequestProperty(name, value) }
                     val r = send(c, method, readTimeout, body, contentType)
-                    if (target == null) preferredHost = i
+                    preferredHosts.remember(pin, hosts, host)
                     return r
                 } catch (e: Exception) {
                     // try the next route or address
@@ -570,6 +592,26 @@ class AgentLink(private val context: Context) {
         // none answered: the computer may have another address on this network (a different Wi-Fi), look for it
         if (isActive) maybeDiscover(pc)
         return null
+    }
+
+    internal class PreferredWifiHosts {
+        private data class Address(val candidates: List<String>, val host: String)
+
+        private val byComputer = java.util.concurrent.ConcurrentHashMap<String, Address>()
+
+        fun order(computer: String, hosts: List<String>): List<String> {
+            // A changed address list starts with its new configured order.
+            val preferred = byComputer[computer]?.takeIf { it.candidates == hosts }?.host ?: return hosts
+            return hosts.sortedBy { it != preferred }
+        }
+
+        fun remember(computer: String, hosts: List<String>, host: String) {
+            byComputer[computer] = Address(hosts, host)
+        }
+
+        fun forget(computer: String) {
+            byComputer.remove(computer)
+        }
     }
 
     private fun send(c: HttpURLConnection, method: String, readTimeout: Int = 4000): Reply =
@@ -890,7 +932,7 @@ class AgentLink(private val context: Context) {
                             reportedMacs ?: pcs.firstOrNull { it.id == id }?.macs ?: emptyList())
                         savePcs(pcs.filter { it.id != pc.id } + pc, pc.id)
                         factory = null
-                        preferredHost = 0
+                        preferredHosts.forget(pc.id)
                     }
                     return null
                 } catch (e: javax.net.ssl.SSLException) {
