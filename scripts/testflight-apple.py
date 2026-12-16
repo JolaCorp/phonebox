@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import plistlib
 import re
 import shutil
@@ -16,6 +17,7 @@ from pathlib import Path
 TEAM_ID = "7H64C3G53A"
 BUNDLE_ID = "io.binteca.phonebox"
 AUTHORIZED_MODELS = ("Mac17,9", "Mac17,14")
+SYSTEM_BIN_DIRS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 VERSION_RE = re.compile(r"^\d+(\.\d+){0,2}$")
 MACHO_MAGICS = {
     b"\xfe\xed\xfa\xce",
@@ -27,16 +29,28 @@ MACHO_MAGICS = {
 }
 
 
-def run(cmd: list[str], *, cwd: Path | None = None, capture: bool = False) -> str:
+def system_first_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Ensure Apple's /usr/bin tools (notably rsync) precede Homebrew overrides."""
+    env = dict(os.environ if base_env is None else base_env)
+    existing = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    ordered: list[str] = []
+    for entry in (*SYSTEM_BIN_DIRS, *existing):
+        if entry not in ordered:
+            ordered.append(entry)
+    env["PATH"] = os.pathsep.join(ordered)
+    return env
+
+
+def run(cmd: list[str], *, cwd: Path | None = None, capture: bool = False, env: dict[str, str] | None = None) -> str:
     print("+", " ".join(cmd), flush=True)
     if capture:
-        proc = subprocess.run(cmd, cwd=cwd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        proc = subprocess.run(cmd, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if proc.stdout:
             print(proc.stdout, end="", flush=True)
         if proc.returncode != 0:
             raise subprocess.CalledProcessError(proc.returncode, cmd, proc.stdout)
         return proc.stdout
-    subprocess.run(cmd, cwd=cwd, check=True)
+    subprocess.run(cmd, cwd=cwd, env=env, check=True)
     return ""
 
 
@@ -258,7 +272,8 @@ def verify_local_export(
                 "-exportOptionsPlist",
                 str(export_plist),
                 "-allowProvisioningUpdates",
-            ]
+            ],
+            env=system_first_env(),
         )
         if platform == "ios":
             ipa = export_dir / "PhoneBox.ipa"
@@ -365,7 +380,8 @@ def export_upload(archive_path: Path, export_plist: Path, build_root: Path) -> N
                 "-exportOptionsPlist",
                 str(export_plist),
                 "-allowProvisioningUpdates",
-            ]
+            ],
+            env=system_first_env(),
         )
     finally:
         if export_dir.exists():

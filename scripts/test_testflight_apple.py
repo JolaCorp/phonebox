@@ -54,6 +54,11 @@ class TestFlightAppleScriptTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 TF.validate_version_arg(bad, "--build-number")
 
+    def test_system_first_env_puts_usr_bin_before_homebrew(self) -> None:
+        env = TF.system_first_env({"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin", "HOME": "/tmp"})
+        self.assertEqual(env["PATH"], "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin")
+        self.assertEqual(env["HOME"], "/tmp")
+
 
 if __name__ == "__main__":
     unittest.main()
